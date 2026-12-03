@@ -353,7 +353,11 @@ class LivekitTokenController extends Controller
         $ttl = 4 * 60 * 60;
 
         // Room admin is room-scoped in LiveKit, so mint one admin token per room.
-        $tokens = $stations->map(function (Station $station) use ($identity, $ttl, $storeId, $storeNumber) {
+        // Who this manager is, readable by the station in the room (the identity is shared by
+        // the store's managers): the station reports what it showed and played to THIS user.
+        $attributes = ['user_id' => (string) $request->attributes->get('authz_user_id')];
+
+        $tokens = $stations->map(function (Station $station) use ($identity, $ttl, $storeId, $storeNumber, $attributes) {
             $room = $station->room_name;
             $isDriveThrough = $station->isDriveThrough();
 
@@ -383,6 +387,7 @@ class LivekitTokenController extends Controller
                     (new AccessTokenOptions())
                         ->setIdentity($identity)
                         ->setTtl($ttl)
+                        ->setAttributes($attributes)
                 )
                 ->setGrant($grant)
                 ->toJwt();

@@ -4,7 +4,6 @@ namespace Tests\Feature;
 
 use App\Models\ScreenUsageSegment;
 use App\Models\Station;
-use App\Models\StationWitnessSegment;
 use App\Models\Store;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -156,25 +155,46 @@ class StationLinkTest extends TestCase
             'started_at' => $from->toIso8601String(), 'ended_at' => $to->toIso8601String()];
     }
 
-    public function test_the_bound_device_reports_what_it_witnessed(): void
+    public function test_station_rows_go_into_the_usage_table_under_the_connected_manager(): void
     {
+        User::factory()->create(['id' => 43, 'name' => 'Omar Manager']);
         $key = $this->makeLink();
         $this->join($key, $this->device)->assertOk();
-        $id = (string) Str::ulid();
+        $t = now()->subHour()->startOfMinute();
+        $shown = (string) Str::ulid();
 
+        // Page shown for 30 min. Maria (42) is connected for minutes 0-10, Omar (43) for 20-30,
+        // nobody for 10-20, and user 999 is not a user here.
         $this->witness($key, $this->device, [
-            $this->seg('display', 'shown', now()->subMinutes(10), now()->subMinutes(5), $id),
-            $this->seg('display', 'sideways', now()->subMinutes(10), now()->subMinutes(5)), // not a state
+            $this->seg('display', 'shown', $t, $t->copy()->addMinutes(30), $shown),
+            $this->seg('manager', '42', $t, $t->copy()->addMinutes(10)),
+            $this->seg('manager', '43', $t->copy()->addMinutes(20), $t->copy()->addMinutes(30)),
+            $this->seg('manager', '999', $t, $t->copy()->addMinutes(30)),
+            $this->seg('display', 'sideways', $t, $t->copy()->addMinutes(5)),                  // not a state
             $this->seg('audio', 'heard', now()->subDays(30), now()->subDays(30)->addMinute()), // too old
         ])->assertNoContent();
 
-        $row = StationWitnessSegment::sole();
-        $this->assertSame($this->station->id, (int) $row->station_id);
+        $rows = ScreenUsageSegment::orderBy('user_id')->orderBy('kind')->get();
+        $this->assertSame(['st_display', 'st_online', 'st_display', 'st_online'], $rows->pluck('kind')->all());
+        $this->assertSame([42, 42, 43, 43], $rows->pluck('user_id')->map(fn ($id) => (int) $id)->all());
+        $this->assertTrue($rows->every(fn ($r) => $r->surface === 'station' && (int) $r->station_id === $this->station->id));
+        $this->assertSame('Maria Manager', $rows[0]->user_name);
+        // Each manager's row is cut to the time they were connected.
+        $this->assertSame(600, (int) $rows[0]->started_at->diffInSeconds($rows[0]->ended_at));
+        $this->assertTrue($rows[2]->started_at->eq($t->copy()->addMinutes(20)));
 
-        // Re-sending the open segment extends it.
-        $this->witness($key, $this->device, [$this->seg('display', 'shown', now()->subMinutes(10), now()->subMinute(), $id)])->assertNoContent();
-        $this->assertSame(1, StationWitnessSegment::count());
-        $this->assertTrue(StationWitnessSegment::sole()->ended_at->gt($row->ended_at));
+        // The still-open segments are re-sent later: the same rows grow, none is added. Maria's
+        // segment was delivered and is gone from the batch, yet her row stays as it was.
+        $this->witness($key, $this->device, [
+            $this->seg('display', 'shown', $t, $t->copy()->addMinutes(40), $shown),
+            $this->seg('manager', '43', $t->copy()->addMinutes(20), $t->copy()->addMinutes(40), $rows[3]->id),
+        ])->assertNoContent();
+
+        $this->assertSame(4, ScreenUsageSegment::count());
+        $omar = ScreenUsageSegment::where('user_id', 43)->where('kind', 'st_display')->sole();
+        $this->assertSame(1200, (int) $omar->started_at->diffInSeconds($omar->ended_at));
+        $maria = ScreenUsageSegment::where('user_id', 42)->where('kind', 'st_display')->sole();
+        $this->assertSame(600, (int) $maria->started_at->diffInSeconds($maria->ended_at));
     }
 
     public function test_witness_from_another_device_is_refused(): void
@@ -182,56 +202,90 @@ class StationLinkTest extends TestCase
         $key = $this->makeLink();
         $this->join($key, $this->device)->assertOk();
 
-        $this->witness($key, $this->phone, [$this->seg('display', 'shown', now()->subMinutes(10), now()->subMinutes(5))])->assertForbidden();
-        $this->assertSame(0, StationWitnessSegment::count());
+        $this->witness($key, $this->phone, [$this->seg('manager', '42', now()->subMinutes(10), now()->subMinutes(5))])->assertForbidden();
+        $this->assertSame(0, ScreenUsageSegment::count());
         $this->assertSame(1, $this->station->fresh()->rejected_joins);
+    }
+
+    public function test_a_manager_cannot_write_station_rows_or_see_them_as_their_own(): void
+    {
+        $segment = fn (array $o) => array_merge([
+            'id' => (string) Str::ulid(), 'room' => 'make-line-1001', 'kind' => 'camera', 'state' => 'visible', 'surface' => 'page',
+            'started_at' => now()->subMinutes(10)->toIso8601String(), 'ended_at' => now()->subMinutes(5)->toIso8601String(),
+        ], $o);
+
+        $this->postJson('/api/1001/usage/segments', ['segments' => [$segment(['kind' => 'st_display', 'state' => 'shown'])]], $this->headers())
+            ->assertUnprocessable();
+        $this->postJson('/api/1001/usage/segments', ['segments' => [$segment(['surface' => 'station'])]], $this->headers())
+            ->assertUnprocessable();
+        $this->assertSame(0, ScreenUsageSegment::count());
+
+        // A station row cannot be overwritten through the manager's endpoint either.
+        $key = $this->makeLink();
+        $this->join($key, $this->device)->assertOk();
+        $id = (string) Str::ulid();
+        $this->witness($key, $this->device, [$this->seg('manager', '42', now()->subMinutes(10), now()->subMinutes(5), $id)])->assertNoContent();
+        $this->postJson('/api/1001/usage/segments', ['segments' => [$segment(['id' => $id, 'kind' => 'session', 'state' => null, 'ended_at' => now()->toIso8601String()])]], $this->headers())
+            ->assertNoContent();
+        $kept = ScreenUsageSegment::sole();
+        $this->assertSame('st_online', $kept->kind);
+        $this->assertSame(300, (int) $kept->started_at->diffInSeconds($kept->ended_at));
+
+        // Their own usage shows their rows, not the station's.
+        $mine = $this->getJson('/api/usage/mine?'.http_build_query(['from' => now()->subDay()->toIso8601String(), 'to' => now()->toIso8601String()]), $this->headers())
+            ->assertOk()->json('segments');
+        $this->assertSame([], $mine);
     }
 
     public function test_the_report_checks_a_manager_against_the_station(): void
     {
-        // The manager: on screen and a face for 60 min, talking 20 of them, tab hidden for 10.
+        // The manager: on screen and a face for 40 of 60 min, talking 20 of them, tab hidden for 20.
         $t0 = Carbon::parse('2026-11-30 15:00:00', 'UTC');
-        $usage = fn (string $kind, ?string $state, int $fromMin, int $toMin, int $talking = 0) => ScreenUsageSegment::create([
+        $row = fn (string $kind, ?string $state, int $fromMin, int $toMin, int $talking = 0, string $surface = 'page') => ScreenUsageSegment::create([
             'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 42, 'user_name' => 'Maria Manager',
-            'kind' => $kind, 'state' => $state, 'surface' => 'page', 'talking_seconds' => $talking,
+            'kind' => $kind, 'state' => $state, 'surface' => $surface, 'talking_seconds' => $talking,
             'started_at' => $t0->copy()->addMinutes($fromMin), 'ended_at' => $t0->copy()->addMinutes($toMin),
         ]);
-        $usage('session', null, 0, 60);
-        $usage('camera', 'visible', 0, 40);
-        $usage('camera', 'unverified', 40, 60);
-        $usage('mic', 'open', 0, 60, 1200);
-        $usage('tab', 'hidden', 30, 50);
-        $usage('device', 'virtual', 0, 5);
-        $usage('liveness', 'static', 35, 60);
+        $row('session', null, 0, 60);
+        $row('main', null, 0, 60);
+        $row('camera', 'visible', 0, 40);
+        $row('camera', 'unverified', 40, 60);
+        $row('mic', 'open', 0, 60, 1200);
+        $row('tab', 'hidden', 30, 50);
+        $row('device', 'virtual', 0, 5);
+        $row('liveness', 'static', 15, 30);
 
-        // The station: page shown for the first 30 min, then covered; speaker silent for the last 45.
-        $saw = fn (string $kind, ?string $state, int $fromMin, int $toMin) => StationWitnessSegment::create([
-            'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'kind' => $kind, 'state' => $state,
-            'started_at' => $t0->copy()->addMinutes($fromMin), 'ended_at' => $t0->copy()->addMinutes($toMin),
-        ]);
-        $saw('online', null, 0, 60);
-        $saw('display', 'shown', 0, 30);
-        $saw('display', 'hidden', 30, 60);
-        $saw('audio', 'heard', 0, 15);
-        $saw('audio', 'silent', 15, 60);
+        // The station, while she was connected: page shown for the first 30 min, then covered;
+        // speaker heard for 15 min, then silent.
+        $saw = fn (string $kind, ?string $state, int $fromMin, int $toMin) => $row($kind, $state, $fromMin, $toMin, 0, 'station');
+        $saw('st_online', null, 0, 60);
+        $saw('st_display', 'shown', 0, 30);
+        $saw('st_display', 'hidden', 30, 60);
+        $saw('st_audio', 'heard', 0, 15);
+        $saw('st_audio', 'silent', 15, 60);
 
-        $report = $this->getJson('/api/usage/report?'.http_build_query([
-            'stores' => ['1001'], 'from' => '2026-11-30T00:00:00Z', 'to' => '2026-12-01T12:00:00Z', 'tz' => 'UTC',
-        ]), $this->headers())->assertOk()->json();
+        $query = http_build_query(['stores' => ['1001'], 'from' => '2026-11-30T00:00:00Z', 'to' => '2026-12-01T12:00:00Z', 'tz' => 'UTC']);
+        $report = $this->getJson('/api/usage/report?'.$query, $this->headers())->assertOk()->json();
 
+        // Present is a face on camera that the station did not report as blocked.
         $user = $report['users'][0];
-        $this->assertSame(40 * 60, $user['present']);
+        $this->assertSame(30 * 60, $user['present']);
         $this->assertSame(30 * 60, $user['present_delivered']);
         $this->assertSame(10 * 60, $user['present_blocked']);
+        $this->assertSame(30 * 60, $user['away']);
         $this->assertSame(20 * 60, $user['unverified']);
-        $this->assertSame(10 * 60, $user['present_tab_hidden']); // minutes 30-40: present and hidden
+        $this->assertSame(0, $user['present_tab_hidden']);       // hidden 30-50, present only until 30
         $this->assertSame(5 * 60, $user['virtual_cam']);
-        $this->assertSame(5 * 60, $user['static_face']);         // minutes 35-40
-        $this->assertSame(1200, $user['talking']);
-        $this->assertSame(300, $user['talking_heard']);          // a quarter of the mic time was heard
+        $this->assertSame(15 * 60, $user['static_face']);
+        // Talking is what the station's speaker let through: a quarter of the hour.
+        $this->assertSame(300, $user['talking']);
+        $this->assertSame(300, $user['talking_heard']);
         $this->assertSame(900, $user['talking_unheard']);
         $this->assertSame(20 * 60, $report['camera']['unverified']);
-        $this->assertSame(30 * 60, $report['totals']['present_delivered']);
+        $this->assertSame(10 * 60, $report['camera']['blocked']);
+        $this->assertSame(30 * 60, $report['totals']['present']);
+        $this->assertSame(30 * 60, $report['stores'][0]['present']);
+        $this->assertSame(300, $report['stores'][0]['talking']);
 
         $screen = collect($report['screens'])->firstWhere('station_id', $this->station->id);
         $this->assertSame(3600, $screen['online']);
@@ -239,7 +293,39 @@ class StationLinkTest extends TestCase
         $this->assertSame(1800, $screen['hidden']);
         $this->assertSame(900, $screen['heard']);
         $this->assertSame(2700, $screen['silent']);
-        $this->assertSame(0, $screen['rejected_joins']);
+        // The screen's own present / talking (the manager's time while it was in the main tile).
+        $this->assertSame(30 * 60, $screen['present']);
+        $this->assertSame(300, $screen['talking']);
+
+        // Boots on the Ground reads the same net numbers.
+        $boots = $this->getJson('/api/usage/boots-on-the-ground?'.$query, $this->headers())->assertOk()->json();
+        $this->assertSame(30 * 60, (int) round($boots['totals']['present']));
+        $this->assertSame(300, (int) round($boots['totals']['talking']));
+    }
+
+    public function test_the_daily_aggregate_and_the_csv_carry_blocked_and_unheard(): void
+    {
+        $t0 = Carbon::parse('2026-11-20 15:00:00', 'UTC');
+        $row = fn (string $kind, ?string $state, int $fromMin, int $toMin, int $talking = 0, string $surface = 'page') => ScreenUsageSegment::create([
+            'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 42, 'user_name' => 'Maria Manager',
+            'kind' => $kind, 'state' => $state, 'surface' => $surface, 'talking_seconds' => $talking,
+            'started_at' => $t0->copy()->addMinutes($fromMin), 'ended_at' => $t0->copy()->addMinutes($toMin),
+        ]);
+        $row('session', null, 0, 60);
+        $row('main', null, 0, 60);
+        $row('camera', 'visible', 0, 60);
+        $row('mic', 'open', 0, 60, 1200);
+        $row('st_display', 'hidden', 45, 60, 0, 'station');
+        $row('st_audio', 'silent', 30, 60, 0, 'station');
+
+        $this->artisan('usage:aggregate-daily', ['--start' => '2026-11-20', '--end' => '2026-11-20'])->assertSuccessful();
+
+        $daily = \Illuminate\Support\Facades\DB::table('screen_usage_daily')->where('work_date', '2026-11-20')->sole();
+        $this->assertSame(45 * 60, (int) $daily->present);
+        $this->assertSame(15 * 60, (int) $daily->present_blocked);
+        $this->assertSame(600, (int) $daily->talking);
+        $this->assertSame(600, (int) $daily->talking_unheard);
+
     }
 
     public function test_usage_segments_from_long_ago_are_not_accepted(): void

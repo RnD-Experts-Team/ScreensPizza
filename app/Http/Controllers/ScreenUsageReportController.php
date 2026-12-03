@@ -38,6 +38,9 @@ class ScreenUsageReportController extends Controller
         'Mini player hours' => 'pip',
         'Visits' => 'visits',
         'Kicks' => 'kicks',
+        // Taken off Present and Talking: the station reported its page was not on screen / its speaker was not audible.
+        'Blocked hours' => 'present_blocked',
+        'Unheard hours' => 'talking_unheard',
     ];
 
     /** The per-station export: the same columns, cut by the station in the main tile. */
@@ -62,6 +65,9 @@ class ScreenUsageReportController extends Controller
         'Mini player hours' => 'pip',
         'Visits' => 'visits',
         'Kicks' => 'kicks',
+        // Taken off Present and Talking: the station reported its page was not on screen / its speaker was not audible.
+        'Blocked hours' => 'present_blocked',
+        'Unheard hours' => 'talking_unheard',
     ];
 
     private const NOT_HOURS = ['date', 'store', 'station_id', 'station', 'user_id', 'name', 'visits', 'kicks'];

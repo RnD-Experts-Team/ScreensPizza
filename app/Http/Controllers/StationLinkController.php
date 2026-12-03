@@ -2,8 +2,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\Station;
-use App\Models\StationWitnessSegment;
+use App\Models\ScreenUsageSegment;
 use App\Models\Store;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
@@ -16,8 +17,9 @@ use Illuminate\Validation\Rule;
  * only works together with that secret. Any other device (a phone, a second PC) is refused
  * and counted, so it neither joins the room nor kicks the real station out.
  *
- * The station page also reports what it witnessed (StationWitnessSegment): the report checks
- * a manager's present and talking time against it.
+ * The station page also reports what it witnessed, into screen_usage_segments on the `station`
+ * surface with the user_id of the manager connected to it: a manager's present and talking
+ * time is checked against those rows.
  *
  * join() and witness() are public: the key and device secret are the credentials.
  * index(), rotate() and resetDevice() are HQ only (pizzasys rule: unscoped `screens manager`).
@@ -116,9 +118,18 @@ class StationLinkController extends Controller
     }
 
     /**
-     * The station page reports what it saw, in batches. Open segments are re-sent with a later
-     * ended_at; the browser-made id turns that into an update. `sent_at` moves a batch from a
-     * PC with a wrong clock onto server time, as in ScreenUsageController::store().
+     * The station page reports what it saw, in batches: who was connected (`manager`, its state
+     * is the user id the manager's LiveKit token carries) and its own states (`display`,
+     * `audio`, `camera`, `mic`). Open segments are re-sent with a later ended_at.
+     *
+     * Rows go into screen_usage_segments on the `station` surface, each with the user_id of the
+     * manager connected at that time: a `manager` segment becomes an `st_online` row, and every
+     * state segment is cut by the managers connected during it, one `st_*` row per manager
+     * (its id is derived from the two segment ids, so a re-send extends the same row). Time with
+     * no manager connected has no user and is not stored.
+     *
+     * `sent_at` moves a batch from a PC with a wrong clock onto server time, as in
+     * ScreenUsageController::store().
      */
     public function witness(Request $request)
     {
@@ -128,7 +139,7 @@ class StationLinkController extends Controller
             'sent_at' => 'nullable|date',
             'segments' => 'required|array|min:1|max:500',
             'segments.*.id' => 'required|ulid',
-            'segments.*.kind' => ['required', Rule::in(array_keys(StationWitnessSegment::STATES))],
+            'segments.*.kind' => ['required', Rule::in(['manager', 'online', 'display', 'audio', 'camera', 'mic'])],
             'segments.*.state' => 'nullable|string|max:16',
             'segments.*.started_at' => 'required|date',
             'segments.*.ended_at' => 'required|date',
@@ -142,43 +153,93 @@ class StationLinkController extends Controller
         $now = now();
         $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds($now, false) : 0;
         $skew = abs($skew) > 5 ? (int) round($skew) : 0;
-        $oldest = $now->copy()->subDays(self::MAX_AGE_DAYS);
+        $oldest = $now->copy()->subDays(self::MAX_AGE_DAYS)->getTimestamp();
+        $latest = $now->copy()->addMinute()->getTimestamp();
+
+        // [id => [user id, from, to]] and [[id, kind, state, from, to]], in server-time seconds.
+        $managers = [];
+        $states = [];
+        foreach ($data['segments'] as $segment) {
+            $a = Carbon::parse($segment['started_at'])->getTimestamp() + $skew;
+            $b = Carbon::parse($segment['ended_at'])->getTimestamp() + $skew;
+            if ($b < $a || $b - $a > 86400 || $b > $latest || $b < $oldest) {
+                continue;
+            }
+            $id = strtolower($segment['id']);
+            $state = $segment['state'] ?? null;
+            $kind = 'st_'.$segment['kind'];
+
+            if ($segment['kind'] === 'manager') {
+                if ($state !== null && ctype_digit($state)) {
+                    $managers[$id] = [(int) $state, $a, $b];
+                }
+            } elseif ($kind !== 'st_online' && in_array($state, ScreenUsageSegment::STATION_KINDS[$kind], true)) {
+                $states[] = [$id, $kind, $state, $a, $b];
+            }
+        }
+
+        // Managers connected earlier whose segment was already delivered: a long state segment
+        // still open now is cut by them too, into the same rows as before.
+        if ($states !== []) {
+            $earlier = ScreenUsageSegment::query()->toBase()
+                ->where('station_id', $station->id)
+                ->where('kind', 'st_online')
+                ->where('started_at', '<', Carbon::createFromTimestamp(max(array_column($states, 4)), 'UTC'))
+                ->where('ended_at', '>', Carbon::createFromTimestamp(min(array_column($states, 3)), 'UTC'))
+                ->get(['id', 'user_id', 'started_at', 'ended_at']);
+            foreach ($earlier as $row) {
+                $managers[$row->id] ??= [
+                    (int) $row->user_id,
+                    Carbon::parse($row->started_at, 'UTC')->getTimestamp(),
+                    Carbon::parse($row->ended_at, 'UTC')->getTimestamp(),
+                ];
+            }
+        }
+
+        // user_id is tied to the users table: a manager not replicated here yet is skipped.
+        $names = User::whereIn('id', array_unique(array_column($managers, 0)))->pluck('name', 'id');
 
         $rows = [];
-        foreach ($data['segments'] as $segment) {
-            $state = $segment['state'] ?? null;
-            if (!in_array($state, StationWitnessSegment::STATES[$segment['kind']], true)) {
+        $row = fn (string $id, int $userId, string $kind, ?string $state, int $a, int $b) => [
+            'id' => $id,
+            'store_id' => $station->store_id,
+            'station_id' => $station->id,
+            'user_id' => $userId,
+            'user_name' => $names[$userId],
+            'kind' => $kind,
+            'state' => $state,
+            'surface' => ScreenUsageSegment::SURFACE_STATION,
+            'started_at' => Carbon::createFromTimestamp($a, 'UTC'),
+            'ended_at' => Carbon::createFromTimestamp($b, 'UTC'),
+            'talking_seconds' => 0,
+            'end_reason' => null,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ];
+        foreach ($managers as $managerId => [$userId, $from, $to]) {
+            if (!isset($names[$userId])) {
                 continue;
             }
-
-            $startedAt = Carbon::parse($segment['started_at'])->utc()->addSeconds($skew);
-            $endedAt = Carbon::parse($segment['ended_at'])->utc()->addSeconds($skew);
-            $duration = $startedAt->diffInSeconds($endedAt, false);
-            if ($duration < 0 || $duration > 86400 || $endedAt->gt($now->copy()->addMinute()) || $endedAt->lt($oldest)) {
-                continue;
+            $rows[$managerId] = $row($managerId, $userId, 'st_online', null, $from, $to);
+            foreach ($states as [$stateId, $kind, $state, $a, $b]) {
+                if (min($b, $to) > max($a, $from)) {
+                    // 26 characters, as the table's ids: the same pair always gives the same row.
+                    $id = substr(hash('sha256', $stateId.'|'.$managerId), 0, 26);
+                    $rows[$id] = $row($id, $userId, $kind, $state, max($a, $from), min($b, $to));
+                }
             }
-
-            $rows[] = [
-                'id' => strtolower($segment['id']),
-                'store_id' => $station->store_id,
-                'station_id' => $station->id,
-                'kind' => $segment['kind'],
-                'state' => $state,
-                'started_at' => $startedAt,
-                'ended_at' => $endedAt,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
         }
 
         if ($rows !== []) {
-            // A row can only be extended by the station that made it.
-            $foreign = StationWitnessSegment::whereIn('id', array_column($rows, 'id'))
-                ->where('station_id', '!=', $station->id)->pluck('id')->all();
-            $rows = array_values(array_filter($rows, fn (array $r) => !in_array($r['id'], $foreign, true)));
+            // Only this station's own rows can be extended: never a manager's, never another station's.
+            $foreign = ScreenUsageSegment::whereIn('id', array_keys($rows))
+                ->where(fn ($q) => $q->where('station_id', '!=', $station->id)->orWhereNull('station_id')
+                    ->orWhere('surface', '!=', ScreenUsageSegment::SURFACE_STATION))
+                ->pluck('id')->all();
+            $rows = array_diff_key($rows, array_flip($foreign));
         }
         if ($rows !== []) {
-            StationWitnessSegment::upsert($rows, ['id'], ['ended_at', 'updated_at']);
+            ScreenUsageSegment::upsert(array_values($rows), ['id'], ['ended_at', 'updated_at']);
         }
 
         Station::whereKey($station->id)->update(['last_seen_at' => $now]);

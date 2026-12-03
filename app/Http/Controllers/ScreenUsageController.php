@@ -89,6 +89,15 @@ class ScreenUsageController extends Controller
         }
 
         if ($rows !== []) {
+            // A re-send extends the sender's own row only: never a station's row, never another manager's.
+            $taken = ScreenUsageSegment::whereIn('id', array_column($rows, 'id'))
+                ->where(fn ($q) => $q->where('user_id', '!=', (int) $request->attributes->get('authz_user_id'))
+                    ->orWhere('surface', ScreenUsageSegment::SURFACE_STATION))
+                ->pluck('id')->all();
+            $rows = array_values(array_filter($rows, fn (array $r) => !in_array($r['id'], $taken, true)));
+        }
+
+        if ($rows !== []) {
             ScreenUsageSegment::upsert($rows, ['id'], ['ended_at', 'talking_seconds', 'end_reason', 'updated_at']);
         }
 
@@ -113,6 +122,8 @@ class ScreenUsageController extends Controller
 
         $segments = ScreenUsageSegment::query()
             ->where('user_id', (int) $request->attributes->get('authz_user_id'))
+            // Their own usage only, not what the stations reported about them.
+            ->whereIn('surface', ScreenUsageSegment::SURFACES)
             ->where('started_at', '<', Carbon::parse($data['to'])->utc())
             ->where('ended_at', '>', Carbon::parse($data['from'])->utc())
             ->orderBy('started_at')
