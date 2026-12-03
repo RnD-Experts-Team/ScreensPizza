@@ -58,7 +58,10 @@ class ScreenUsageController extends Controller
             $endedAt = Carbon::parse($segment['ended_at'])->utc()->addSeconds($skew);
             $duration = $startedAt->diffInSeconds($endedAt, false);
 
-            if ($duration < 0 || $duration > 86400 || $endedAt->gt($now->copy()->addMinute())) {
+            // Nothing is back-filled: a row ending more than a week ago is not accepted (a
+            // journal left by a closed tab is pushed by the next page load, days later at most).
+            if ($duration < 0 || $duration > 86400 || $endedAt->gt($now->copy()->addMinute())
+                || $endedAt->lt($now->copy()->subDays(StationLinkController::MAX_AGE_DAYS))) {
                 continue;
             }
 

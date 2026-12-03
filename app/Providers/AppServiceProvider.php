@@ -99,6 +99,19 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        // Unauthenticated, takes a station's secret link key (192 random bits, so guessing is
+        // hopeless; the limit is against floods). Keyed per link only: every station reaches
+        // this through the dashboard's proxy, so they all share its one IP address, and a
+        // per-IP limit would throttle the whole fleet when it reconnects after a deploy.
+        RateLimiter::for('station-link', fn (Request $request) => [
+            Limit::perMinute(20)->by('link:'.hash('sha256', (string) $request->input('key'))),
+        ]);
+
+        // The station page's witness pushes: one a minute, plus one after each state change.
+        RateLimiter::for('station-witness', fn (Request $request) => [
+            Limit::perMinute(60)->by('witness:'.hash('sha256', (string) $request->input('key'))),
+        ]);
+
         // auth.secret.key routes (the Excel export): per secret and IP, as in LC_PIZZA_DATA.
         // The secret is read the way CheckSecretKeyMiddleware reads it, and only its hash is kept.
         RateLimiter::for('service-secret', function (Request $request) {

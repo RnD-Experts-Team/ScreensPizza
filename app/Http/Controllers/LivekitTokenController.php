@@ -27,11 +27,12 @@ class LivekitTokenController extends Controller
         int $ttlSeconds,
         array $metadata = []
     ): void {
-        LivekitIssuedToken::create([
+        // Two tokens for the same identity and room minted in the same second are the same
+        // JWT (a station rejoining at once): one registry row, not a unique-key error.
+        LivekitIssuedToken::updateOrCreate(['token_hash' => hash('sha256', $jwt)], [
             'scope' => $scope,
             'identity' => $identity,
             'room' => $room,
-            'token_hash' => hash('sha256', $jwt),
             'issued_at' => now(),
             'expires_at' => Carbon::now()->addSeconds($ttlSeconds),
             'metadata' => $metadata,
@@ -253,6 +254,11 @@ class LivekitTokenController extends Controller
     // Station token to join own room
     public function station(Request $request, string $StoreId, Station $station)
     {
+        // Off once every station opens from its secret link (StationLinkController).
+        if (!config('livekit.station_password_login')) {
+            abort(403, 'Station password sign-in is turned off. Open the station from its link.');
+        }
+
         $data = $request->validate([
             'password' => 'required|string',
         ]);
@@ -267,6 +273,17 @@ class LivekitTokenController extends Controller
             abort(404, 'Station not found for provided storeId.');
         }
 
+        return response()->json($this->stationSession($station, $StoreId));
+    }
+
+    /**
+     * The station's own LiveKit session: join + speak + listen in its room only.
+     *
+     * @return array<string, mixed>
+     */
+    public function stationSession(Station $station, string $StoreId): array
+    {
+        $storeId = (int) $station->store_id;
         $room = $station->room_name;
         $identity = 'station:' . $station->id;
         $ttl = 4 * 60 * 60;
@@ -299,14 +316,14 @@ class LivekitTokenController extends Controller
             'can_publish_data' => true,
         ]);
 
-        return response()->json([
+        return [
             'server_url' => config('livekit.host'),
             'storeId' => $StoreId,
             'store_id' => $storeId,
             'room' => $room,
             'token' => $token,
             'media' => $this->stationMediaPayload($station),
-        ]);
+        ];
     }
 
     // Supervisor token for all rooms in a store, optionally filtered by ?stations=1,2,3

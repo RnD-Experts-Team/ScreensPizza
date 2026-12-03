@@ -37,14 +37,21 @@ class UsageDataset extends ReportDataset
         'camera' => 'Camera',
         'mic' => 'Microphone',
         'talk_all' => 'Talk to all',
+        'tab' => 'Browser tab',
+        'device' => 'Camera device',
+        'liveness' => 'Face movement',
     ];
 
     private const STATE_LABELS = [
         'visible' => 'Face visible',
         'no_face' => 'No face',
         'covered' => 'Camera covered',
+        'unverified' => 'Face not checked',
         'open' => 'Open',
         'dead' => 'Dead',
+        'hidden' => 'Tab hidden',
+        'virtual' => 'Virtual camera',
+        'static' => 'Face not moving',
     ];
 
     private const STATION_TYPE_LABELS = [

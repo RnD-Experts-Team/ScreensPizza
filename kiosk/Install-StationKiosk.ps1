@@ -1,0 +1,1088 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Locks a store "station" PC down to one full-screen web page.
+
+.DESCRIPTION
+  Run once per PC as SYSTEM or an elevated administrator (MeshCentral terminal or "Run commands").
+  Idempotent: safe to run again (for example to change the URL or the volume).
+  Logs to C:\ProgramData\StationKiosk\install.log.
+  Writes a restore record to C:\ProgramData\StationKiosk\state.json BEFORE any input device is disabled.
+  Read README.md first. Test on one pilot PC before a wider rollout.
+
+.EXAMPLE
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -StationUrl "https://dashboard.example.com/en/station/KEY" -WhatIf
+
+.EXAMPLE
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -StationUrl "https://dashboard.example.com/en/station/KEY" -Reboot
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [Parameter(Mandatory = $true)][string]$StationUrl,
+    [ValidateSet('Edge', 'Chrome')][string]$Browser = 'Edge',
+    [ValidateRange(0, 100)][int]$Volume = 80,
+    [ValidatePattern('^[A-Za-z0-9_\-]{1,20}$')][string]$KioskUser = 'station',
+
+    # Windows service name of the MeshAgent. "Mesh Agent" is the default of an unbranded agent.
+    [string]$MeshServiceName = 'Mesh Agent',
+    # Windows Update active hours (no automatic restart inside this window). Maximum span is 18 hours.
+    [ValidateRange(0, 23)][int]$ActiveHoursStart = 6,
+    [ValidateRange(0, 23)][int]$ActiveHoursEnd = 0,
+
+    # Local input is NOT locked by default. Pass -LockInput to also disable the keyboard, mouse,
+    # touch and HID devices and block new ones. Do that only after MeshCentral remote keyboard
+    # and mouse are proven to work on a locked pilot PC: with input locked, MeshCentral is the
+    # only way to operate the machine.
+    [switch]$LockInput,
+    # Kept so older command lines still run; not locking is the default now.
+    [switch]$SkipInputLock,
+    # Leave Bluetooth radios alone (only if the station needs a Bluetooth speaker; Bluetooth keyboards stay blocked by class).
+    [switch]$KeepBluetooth,
+    # Do not deny access to removable storage.
+    [switch]$AllowRemovableStorage,
+    # Restart the PC 15 seconds after a successful install.
+    [switch]$Reboot
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:DryRun = [bool]$WhatIfPreference
+$WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
+if (-not $LockInput) { $SkipInputLock = $true }   # the input lock is opt-in
+
+$script:Dir          = Join-Path $env:ProgramData 'StationKiosk'
+$script:StatusDir    = Join-Path $script:Dir 'status'
+$script:LogFile      = Join-Path $script:Dir 'install.log'
+$script:StateFile    = Join-Path $script:Dir 'state.json'
+$script:ConfigFile   = Join-Path $script:Dir 'kiosk.json'
+$script:WatchdogFile = Join-Path $script:Dir 'Watchdog.ps1'
+$script:GuardFile    = Join-Path $script:Dir 'MeshGuard.ps1'
+$script:TickExe      = Join-Path $script:Dir 'StationKioskTick.exe'
+$script:VolumeStatus = Join-Path $script:StatusDir 'volume.json'
+$script:TaskPath     = '\StationKiosk\'
+$script:Errors       = 0
+$script:Warnings     = 0
+$script:Summary      = New-Object System.Collections.ArrayList
+$script:KioskMount   = $null
+$script:KioskMountLoaded = $false
+$script:HKLM = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+$script:HKU  = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::Users, [Microsoft.Win32.RegistryView]::Default)
+
+# Device setup classes (GUIDs from Microsoft Learn, "System-Defined Device Setup Classes Available to Vendors").
+$ClassKeyboard  = '{4d36e96b-e325-11ce-bfc1-08002be10318}'
+$ClassMouse     = '{4d36e96f-e325-11ce-bfc1-08002be10318}'
+$ClassHID       = '{745a17a0-74d3-11d0-b6fe-00a0c90f57da}'
+$ClassBluetooth = '{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}'
+
+# ------------------------------------------------------------------ helpers
+
+function Write-Log {
+    param([string]$Message, [ValidateSet('INFO', 'WARN', 'ERROR', 'WHATIF')][string]$Level = 'INFO')
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Write-Host $line
+    if (-not $script:DryRun) {
+        try { [System.IO.File]::AppendAllText($script:LogFile, $line + [Environment]::NewLine) } catch { }
+    }
+    if ($Level -eq 'WARN') { $script:Warnings++ }
+    if ($Level -eq 'ERROR') { $script:Errors++ }
+}
+
+function Add-Summary { param([string]$Status, [string]$Text) [void]$script:Summary.Add(('[{0}] {1}' -f $Status, $Text)) }
+
+function Invoke-Step {
+    param([string]$Name, [scriptblock]$Body)
+    Write-Log "--- $Name"
+    try { & $Body; Add-Summary 'OK' $Name }
+    catch { Write-Log "$Name failed: $($_.Exception.Message)" 'ERROR'; Add-Summary 'FAIL' "$Name : $($_.Exception.Message)" }
+}
+
+function Invoke-Native {
+    # Runs a console program without PowerShell's stderr handling. Returns ExitCode and Output.
+    param([string]$File, [string]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $File; $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd(); $err = $p.StandardError.ReadToEnd()
+    $p.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $p.ExitCode; Output = ($out + $err).Trim() }
+}
+
+function ConvertTo-Hashtable {
+    param($Object)
+    $h = @{}
+    if ($null -ne $Object) { foreach ($p in $Object.PSObject.Properties) { $h[$p.Name] = $p.Value } }
+    return $h
+}
+
+function Get-MaskedUrl {
+    param([Uri]$Uri)
+    $segments = $Uri.AbsolutePath.TrimEnd('/').Split('/')
+    if ($segments.Length -gt 1) { $segments[$segments.Length - 1] = '***' }
+    return $Uri.GetLeftPart([UriPartial]::Authority) + ($segments -join '/')
+}
+
+# ------------------------------------------------------------------ state (restore record)
+
+function New-State {
+    return @{
+        Version = 1; InstalledAt = (Get-Date).ToString('s'); UpdatedAt = $null
+        KioskUser = $null; KioskSid = $null; UserCreated = $false
+        Browser = $null; Origin = $null; StationUrl = $null; Volume = $null
+        MeshServiceName = $null; InputLocked = $false; HibernateWasEnabled = $null
+        Registry = (New-Object System.Collections.ArrayList)
+        KeysCreated = (New-Object System.Collections.ArrayList)
+        DisabledDevices = (New-Object System.Collections.ArrayList)
+        Tasks = (New-Object System.Collections.ArrayList)
+    }
+}
+
+function Import-State {
+    $state = New-State
+    if (Test-Path -LiteralPath $script:StateFile) {
+        $raw = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json
+        foreach ($p in $raw.PSObject.Properties) {
+            switch ($p.Name) {
+                'Registry'        { foreach ($r in @($p.Value)) { if ($null -ne $r) { [void]$state.Registry.Add((ConvertTo-Hashtable $r)) } } }
+                'KeysCreated'     { foreach ($r in @($p.Value)) { if ($null -ne $r) { [void]$state.KeysCreated.Add((ConvertTo-Hashtable $r)) } } }
+                'DisabledDevices' { foreach ($r in @($p.Value)) { if ($null -ne $r) { [void]$state.DisabledDevices.Add((ConvertTo-Hashtable $r)) } } }
+                'Tasks'           { foreach ($r in @($p.Value)) { if ($null -ne $r) { [void]$state.Tasks.Add([string]$r) } } }
+                default           { $state[$p.Name] = $p.Value }
+            }
+        }
+        Write-Log "Loaded existing restore record ($($state.Registry.Count) registry entries, $($state.DisabledDevices.Count) devices)."
+    }
+    return $state
+}
+
+function Save-State {
+    if ($script:DryRun) { return }
+    $script:State.UpdatedAt = (Get-Date).ToString('s')
+    $json = $script:State | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($script:StateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    # state.json and the log are for administrators only.
+    foreach ($f in @($script:StateFile, $script:LogFile)) {
+        if (Test-Path -LiteralPath $f) {
+            $acl = New-Object System.Security.AccessControl.FileSecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl', 'Allow')))
+            }
+            [System.IO.File]::SetAccessControl($f, $acl)
+        }
+    }
+}
+
+# ------------------------------------------------------------------ registry with restore record
+
+function Resolve-Reg {
+    param([string]$Hive, [string]$Key)
+    switch ($Hive) {
+        'HKLM'    { return @{ Root = $script:HKLM; Path = $Key } }
+        'DEFAULT' { return @{ Root = $script:HKU; Path = ".DEFAULT\$Key" } }
+        'KIOSK'   {
+            if (-not $script:KioskMount) { throw "Kiosk user hive is not mounted (needed for $Key)." }
+            return @{ Root = $script:HKU; Path = "$($script:KioskMount)\$Key" }
+        }
+    }
+    throw "Unknown hive $Hive"
+}
+
+function Test-RegRecord {
+    param([string]$Hive, [string]$Key, [string]$Name)
+    foreach ($r in $script:State.Registry) {
+        if ($r.Hive -eq $Hive -and $r.Key -eq $Key -and $r.Name -eq $Name) { return $true }
+    }
+    return $false
+}
+
+function Add-KeyCreatedRecords {
+    param([string]$Hive, [string]$Key)
+    $r = Resolve-Reg $Hive $Key
+    $parts = $Key.Split('\')
+    for ($i = 1; $i -le $parts.Length; $i++) {
+        $sub = ($parts[0..($i - 1)] -join '\')
+        $rr = Resolve-Reg $Hive $sub
+        $k = $rr.Root.OpenSubKey($rr.Path, $false)
+        if ($k) { $k.Close(); continue }
+        $known = $false
+        foreach ($c in $script:State.KeysCreated) { if ($c.Hive -eq $Hive -and $c.Key -eq $sub) { $known = $true } }
+        if (-not $known) { [void]$script:State.KeysCreated.Add(@{ Hive = $Hive; Key = $sub }) }
+    }
+}
+
+function Set-Reg {
+    param([string]$Hive, [string]$Key, [string]$Name, $Value,
+          [ValidateSet('DWord', 'String')][string]$Kind = 'DWord', [string]$Group = 'Machine')
+    if ($script:DryRun) { Write-Log "set $Hive\$Key [$Name] = $Value ($Kind)" 'WHATIF'; return }
+    $r = Resolve-Reg $Hive $Key
+    if (-not (Test-RegRecord $Hive $Key $Name)) {
+        $existed = $false; $old = $null; $oldKind = $null
+        $k = $r.Root.OpenSubKey($r.Path, $false)
+        if ($k) {
+            if ($k.GetValueNames() -contains $Name) {
+                $existed = $true
+                $old = $k.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $oldKind = $k.GetValueKind($Name).ToString()
+            }
+            $k.Close()
+        } else { Add-KeyCreatedRecords $Hive $Key }
+        [void]$script:State.Registry.Add(@{ Hive = $Hive; Key = $Key; Name = $Name; Existed = $existed; OldValue = $old; OldKind = $oldKind; NewValue = $Value; NewKind = $Kind; Group = $Group })
+    }
+    $k = $r.Root.CreateSubKey($r.Path)
+    try {
+        if ($Kind -eq 'DWord') { $k.SetValue($Name, [int]$Value, [Microsoft.Win32.RegistryValueKind]::DWord) }
+        else { $k.SetValue($Name, [string]$Value, [Microsoft.Win32.RegistryValueKind]::String) }
+    } finally { $k.Close() }
+}
+
+function Remove-Reg {
+    # Deletes a value. -NoRecordOldValue keeps secrets (a plaintext DefaultPassword) out of state.json.
+    param([string]$Hive, [string]$Key, [string]$Name, [string]$Group = 'Machine', [switch]$NoRecordOldValue)
+    if ($script:DryRun) { Write-Log "delete $Hive\$Key [$Name]" 'WHATIF'; return }
+    $r = Resolve-Reg $Hive $Key
+    $k = $r.Root.OpenSubKey($r.Path, $true)
+    if (-not $k) { return }
+    try {
+        if ($k.GetValueNames() -contains $Name) {
+            if (-not (Test-RegRecord $Hive $Key $Name)) {
+                $old = $null; $oldKind = $null; $existed = $true
+                if ($NoRecordOldValue) { $existed = $false }
+                else { $old = $k.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $oldKind = $k.GetValueKind($Name).ToString() }
+                [void]$script:State.Registry.Add(@{ Hive = $Hive; Key = $Key; Name = $Name; Existed = $existed; OldValue = $old; OldKind = $oldKind; NewValue = $null; NewKind = 'Deleted'; Group = $Group })
+            }
+            $k.DeleteValue($Name, $false)
+        }
+    } finally { $k.Close() }
+}
+
+function Add-RegListValue {
+    # Policy "list" keys hold values named 1, 2, 3 ... Adds $Data under the next free number unless it is already listed.
+    param([string]$Hive, [string]$Key, [string]$Data, [string]$Group = 'Machine')
+    if ($script:DryRun) { Write-Log "list $Hive\$Key += $Data" 'WHATIF'; return }
+    $r = Resolve-Reg $Hive $Key
+    $k = $r.Root.OpenSubKey($r.Path, $false)
+    $used = @()
+    if ($k) {
+        foreach ($n in $k.GetValueNames()) {
+            if ([string]$k.GetValue($n) -eq $Data) { $k.Close(); return }
+            $num = 0
+            if ([int]::TryParse($n, [ref]$num)) { $used += $num }
+        }
+        $k.Close()
+    }
+    $next = 1
+    while ($used -contains $next) { $next++ }
+    Set-Reg $Hive $Key ([string]$next) $Data 'String' $Group
+}
+
+# ------------------------------------------------------------------ native code (compiled in memory; nothing is downloaded)
+
+$NativeSource = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace StationKioskNative
+{
+    // LSA secret "DefaultPassword": the method documented in "Protecting the Automatic Logon Password"
+    // (Microsoft Learn) and used by Sysinternals Autologon.
+    public static class Lsa
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LSA_OBJECT_ATTRIBUTES
+        {
+            public uint Length; public IntPtr RootDirectory; public IntPtr ObjectName;
+            public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService;
+        }
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaOpenPolicy(IntPtr systemName, ref LSA_OBJECT_ATTRIBUTES attributes, uint access, out IntPtr handle);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaStorePrivateData(IntPtr handle, ref LSA_UNICODE_STRING keyName, IntPtr privateData);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaClose(IntPtr handle);
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaNtStatusToWinError(uint status);
+
+        private const uint POLICY_CREATE_SECRET = 0x00000020;
+
+        private static LSA_UNICODE_STRING Make(string s)
+        {
+            LSA_UNICODE_STRING u = new LSA_UNICODE_STRING();
+            u.Buffer = Marshal.StringToHGlobalUni(s);
+            u.Length = (ushort)(s.Length * 2);
+            u.MaximumLength = (ushort)((s.Length + 1) * 2);
+            return u;
+        }
+
+        // value == null deletes the secret.
+        public static void Store(string keyName, string value)
+        {
+            LSA_OBJECT_ATTRIBUTES attrs = new LSA_OBJECT_ATTRIBUTES();
+            attrs.Length = (uint)Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+            IntPtr handle;
+            uint status = LsaOpenPolicy(IntPtr.Zero, ref attrs, POLICY_CREATE_SECRET, out handle);
+            if (status != 0) { throw new Win32Exception((int)LsaNtStatusToWinError(status)); }
+
+            LSA_UNICODE_STRING key = Make(keyName);
+            LSA_UNICODE_STRING data = new LSA_UNICODE_STRING();
+            IntPtr pData = IntPtr.Zero;
+            try
+            {
+                if (value != null)
+                {
+                    data = Make(value);
+                    pData = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(LSA_UNICODE_STRING)));
+                    Marshal.StructureToPtr(data, pData, false);
+                }
+                status = LsaStorePrivateData(handle, ref key, pData);
+                if (status != 0) { throw new Win32Exception((int)LsaNtStatusToWinError(status)); }
+            }
+            finally
+            {
+                if (data.Buffer != IntPtr.Zero)
+                {
+                    for (int i = 0; i < data.MaximumLength; i++) { Marshal.WriteByte(data.Buffer, i, 0); }
+                    Marshal.FreeHGlobal(data.Buffer);
+                }
+                if (pData != IntPtr.Zero) { Marshal.FreeHGlobal(pData); }
+                Marshal.FreeHGlobal(key.Buffer);
+                LsaClose(handle);
+            }
+        }
+    }
+
+    public static class Profile
+    {
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
+        private static extern int CreateProfile(string userSid, string userName, StringBuilder profilePath, uint cchProfilePath);
+
+        // Returns the new profile path, or null when the profile already exists.
+        public static string Create(string sid, string userName)
+        {
+            StringBuilder sb = new StringBuilder(520);
+            int hr = CreateProfile(sid, userName, sb, (uint)sb.Capacity);
+            if (hr == 0) { return sb.ToString(); }
+            if (hr == unchecked((int)0x800700B7)) { return null; }
+            throw new Win32Exception(hr);
+        }
+    }
+}
+'@
+
+# Windowless helper run every minute in the kiosk session: sets the volume, unmutes, writes a status file
+# and restarts the watchdog if it is gone. C# 5 syntax only (the compiler shipped with .NET Framework).
+$TickSource = @'
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace StationKioskTick
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    internal class MMDeviceEnumeratorCom { }
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+    }
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        [PreserveSig] int OpenPropertyStore(int access, out IntPtr properties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out int state);
+    }
+
+    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr notify);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr notify);
+        [PreserveSig] int GetChannelCount(out uint count);
+        [PreserveSig] int SetMasterVolumeLevel(float levelDb, ref Guid context);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid context);
+        [PreserveSig] int GetMasterVolumeLevel(out float levelDb);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+        [PreserveSig] int SetChannelVolumeLevel(uint channel, float levelDb, ref Guid context);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint channel, float level, ref Guid context);
+        [PreserveSig] int GetChannelVolumeLevel(uint channel, out float levelDb);
+        [PreserveSig] int GetChannelVolumeLevelScalar(uint channel, out float level);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    public class EndpointInfo
+    {
+        public string Id = "";
+        public float Level = -1f;
+        public bool Muted = false;
+        public string Error = "";
+    }
+
+    public static class Audio
+    {
+        // flow: 0 = render (speaker), 1 = capture (microphone). role: 0 = console, 1 = multimedia, 2 = communications.
+        // level < 0 leaves the level alone. Returns the state read back after the change.
+        public static EndpointInfo Apply(int flow, int role, float level, bool unmute)
+        {
+            EndpointInfo info = new EndpointInfo();
+            try
+            {
+                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
+                IMMDevice device;
+                int hr = enumerator.GetDefaultAudioEndpoint(flow, role, out device);
+                if (hr != 0 || device == null) { info.Error = "no default endpoint (0x" + hr.ToString("X8") + ")"; return info; }
+                string id;
+                device.GetId(out id);
+                info.Id = id ?? "";
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                object o;
+                hr = device.Activate(ref iid, 23 /* CLSCTX_ALL */, IntPtr.Zero, out o);
+                if (hr != 0 || o == null) { info.Error = "Activate failed (0x" + hr.ToString("X8") + ")"; return info; }
+                IAudioEndpointVolume vol = (IAudioEndpointVolume)o;
+                Guid ctx = Guid.Empty;
+                if (level >= 0f) { vol.SetMasterVolumeLevelScalar(Math.Min(1f, level), ref ctx); }
+                if (unmute) { vol.SetMute(false, ref ctx); }
+                float l; bool m;
+                vol.GetMasterVolumeLevelScalar(out l);
+                vol.GetMute(out m);
+                info.Level = l; info.Muted = m;
+            }
+            catch (Exception ex) { info.Error = ex.GetType().Name + ": " + ex.Message; }
+            return info;
+        }
+
+        public static EndpointInfo Read(int flow, int role) { return Apply(flow, role, -1f, false); }
+    }
+
+    public static class Program
+    {
+        private static string Esc(string s)
+        {
+            if (s == null) { return ""; }
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
+        }
+
+        private static string Json(string name, EndpointInfo e)
+        {
+            return "\"" + name + "\":{\"id\":\"" + Esc(e.Id) + "\",\"level\":" + e.Level.ToString("0.###", CultureInfo.InvariantCulture)
+                + ",\"muted\":" + (e.Muted ? "true" : "false") + ",\"error\":\"" + Esc(e.Error) + "\"}";
+        }
+
+        // args: <volume 0-100> [status file] [watchdog script] [stay]
+        // "stay" is used when this program is the kiosk user's shell: it keeps running and repeats the work
+        // every 60 seconds, so the shell process never exits.
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            int volume = 80;
+            if (args.Length > 0) { int.TryParse(args[0], out volume); }
+            if (volume < 0) { volume = 0; }
+            if (volume > 100) { volume = 100; }
+            bool stay = (args.Length > 3 && string.Equals(args[3], "stay", StringComparison.OrdinalIgnoreCase));
+            Tick(volume, args);
+            while (stay)
+            {
+                Thread.Sleep(60000);
+                Tick(volume, args);
+            }
+            return 0;
+        }
+
+        private static void Tick(int volume, string[] args)
+        {
+            float level = volume / 100f;
+
+            EndpointInfo render = Audio.Apply(0, 0, level, true);
+            EndpointInfo comms = Audio.Apply(0, 2, level, true);
+            EndpointInfo capture = Audio.Apply(1, 0, -1f, true);
+
+            bool watchdogRunning = true;
+            string watchdogNote = "";
+            try
+            {
+                Mutex m = Mutex.OpenExisting("Local\\StationKioskWatchdog");
+                m.Close();
+            }
+            catch (WaitHandleCannotBeOpenedException) { watchdogRunning = false; }
+            catch (Exception ex) { watchdogNote = ex.GetType().Name; }
+
+            if (!watchdogRunning && args.Length > 2 && File.Exists(args[2]))
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell\\v1.0\\powershell.exe");
+                    psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + args[2] + "\"";
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    Process.Start(psi);
+                    watchdogNote = "started";
+                }
+                catch (Exception ex) { watchdogNote = "start failed: " + ex.Message; }
+            }
+
+            if (args.Length > 1)
+            {
+                try
+                {
+                    string json = "{\"time\":\"" + DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + "\",\"target\":" + volume.ToString(CultureInfo.InvariantCulture)
+                        + "," + Json("render", render) + "," + Json("communications", comms) + "," + Json("capture", capture)
+                        + ",\"watchdogRunning\":" + (watchdogRunning ? "true" : "false") + ",\"watchdogNote\":\"" + Esc(watchdogNote) + "\"}";
+                    File.WriteAllText(args[1], json, new UTF8Encoding(false));
+                }
+                catch (Exception) { }
+            }
+        }
+    }
+}
+'@
+
+# Runs as the kiosk user's shell helper: keeps exactly one browser window on the station URL.
+$WatchdogSource = @'
+# StationKiosk watchdog. Written by Install-StationKiosk.ps1; do not edit on the station (it is overwritten).
+$ErrorActionPreference = 'Continue'
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$created = $false
+$mutex = New-Object System.Threading.Mutex($true, 'Local\StationKioskWatchdog', [ref]$created)
+if (-not $created) { exit 0 }
+
+$cfgPath = Join-Path $dir 'kiosk.json'
+$logPath = Join-Path $dir 'status\watchdog.log'
+function Write-WatchdogLog {
+    param([string]$Message)
+    try {
+        if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 1MB)) { Remove-Item -LiteralPath $logPath -Force }
+        Add-Content -LiteralPath $logPath -Value ('{0} {1}' -f (Get-Date -Format s), $Message)
+    } catch { }
+}
+
+$sessionId = (Get-Process -Id $PID).SessionId
+$graceUntil = [datetime]::MinValue
+Write-WatchdogLog "watchdog started in session $sessionId"
+
+while ($true) {
+    try {
+        $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+        $name = [System.IO.Path]::GetFileNameWithoutExtension($cfg.BrowserPath)
+        $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
+        $windows = @($procs | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+        if (($windows.Count -eq 0) -and ((Get-Date) -gt $graceUntil)) {
+            foreach ($p in $procs) { try { $p.Kill() } catch { } }
+            if ($procs.Count -gt 0) { Start-Sleep -Milliseconds 500 }
+            Start-Process -FilePath $cfg.BrowserPath -ArgumentList @($cfg.BrowserArgs) | Out-Null
+            $graceUntil = (Get-Date).AddSeconds(20)
+            Write-WatchdogLog "browser launched ($name)"
+        }
+    } catch { Write-WatchdogLog ("error: " + $_.Exception.Message) }
+    Start-Sleep -Seconds 2
+}
+'@
+
+$GuardSource = @'
+# StationKiosk MeshAgent guard. Runs as SYSTEM every 5 minutes. Starts the MeshAgent service if it is stopped.
+param([string]$ServiceName = 'Mesh Agent')
+$log = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'meshguard.log'
+try {
+    $s = Get-Service -Name $ServiceName -ErrorAction Stop
+    if ($s.Status -ne 'Running') {
+        Start-Service -Name $ServiceName -ErrorAction Stop
+        Add-Content -LiteralPath $log -Value ('{0} service "{1}" was {2}; started it' -f (Get-Date -Format s), $ServiceName, $s.Status)
+    }
+} catch {
+    Add-Content -LiteralPath $log -Value ('{0} error: {1}' -f (Get-Date -Format s), $_.Exception.Message)
+}
+'@
+
+# ------------------------------------------------------------------ building blocks
+
+function Get-MeshService {
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter ("Name='{0}'" -f $MeshServiceName.Replace("'", "''")) -ErrorAction SilentlyContinue
+    if (-not $svc) {
+        $svc = Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue |
+            Where-Object { $_.PathName -match 'MeshAgent' -or $_.Name -like 'Mesh Agent*' } | Select-Object -First 1
+    }
+    return $svc
+}
+
+function Find-BrowserPath {
+    param([string]$Which)
+    if ($Which -eq 'Edge') {
+        $exe = 'msedge.exe'
+        $candidates = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe")
+    } else {
+        $exe = 'chrome.exe'
+        $candidates = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe")
+    }
+    $k = $script:HKLM.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\$exe")
+    if ($k) { $p = [string]$k.GetValue(''); $k.Close(); if ($p) { $candidates = @($p.Trim('"')) + $candidates } }
+    foreach ($c in $candidates) { if ($c -and (Test-Path -LiteralPath $c)) { return $c } }
+    return $null
+}
+
+function New-RandomPassword {
+    param([int]$Length = 32)
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+-=?@_')
+    $all = ($sets -join '').ToCharArray()
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] 4
+    $chars = New-Object System.Collections.ArrayList
+    foreach ($s in $sets) { $rng.GetBytes($buf); [void]$chars.Add($s[[int]([BitConverter]::ToUInt32($buf, 0) % $s.Length)]) }
+    while ($chars.Count -lt $Length) { $rng.GetBytes($buf); [void]$chars.Add($all[[int]([BitConverter]::ToUInt32($buf, 0) % $all.Length)]) }
+    for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+        $rng.GetBytes($buf); $j = [int]([BitConverter]::ToUInt32($buf, 0) % ($i + 1))
+        $t = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $t
+    }
+    return (-join $chars)
+}
+
+function Get-ProfilePath {
+    param([string]$Sid)
+    $k = $script:HKLM.OpenSubKey("SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Sid")
+    if (-not $k) { return $null }
+    $p = [string]$k.GetValue('ProfileImagePath'); $k.Close()
+    return $p
+}
+
+function Mount-KioskHive {
+    if ($script:DryRun) { return }
+    $sid = $script:State.KioskSid
+    $k = $script:HKU.OpenSubKey($sid)
+    if ($k) { $k.Close(); $script:KioskMount = $sid; $script:KioskMountLoaded = $false; return }   # user is logged on
+    $profilePath = Get-ProfilePath $sid
+    if (-not $profilePath -or -not (Test-Path -LiteralPath (Join-Path $profilePath 'NTUSER.DAT'))) {
+        $created = [StationKioskNative.Profile]::Create($sid, $script:State.KioskUser)
+        Write-Log "Created user profile: $created"
+        $profilePath = Get-ProfilePath $sid
+    }
+    if (-not $profilePath) { throw "No profile path for $sid." }
+    $r = Invoke-Native 'reg.exe' ('load "HKU\StationKioskHive" "{0}"' -f (Join-Path $profilePath 'NTUSER.DAT'))
+    if ($r.ExitCode -ne 0) { throw "reg load failed: $($r.Output)" }
+    $script:KioskMount = 'StationKioskHive'; $script:KioskMountLoaded = $true
+}
+
+function Dismount-KioskHive {
+    if (-not $script:KioskMountLoaded) { $script:KioskMount = $null; return }
+    for ($i = 0; $i -lt 6; $i++) {
+        [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        $r = Invoke-Native 'reg.exe' 'unload "HKU\StationKioskHive"'
+        if ($r.ExitCode -eq 0) { $script:KioskMount = $null; $script:KioskMountLoaded = $false; return }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Log 'Could not unload HKU\StationKioskHive. It is released at the next reboot.' 'WARN'
+}
+
+function Set-DirectoryAcl {
+    param([string]$Path, [string]$KioskSid, [string]$KioskRights)
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [System.Security.AccessControl.PropagationFlags]::None
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl', $inherit, $none, 'Allow')))
+    }
+    if ($KioskSid) {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($KioskSid)), $KioskRights, $inherit, $none, 'Allow')))
+    }
+    [System.IO.Directory]::SetAccessControl($Path, $acl)
+}
+
+function Get-InputDevices {
+    # Present keyboards, mice and HID devices on real buses. Software devices (ROOT, RDP's TERMINPUT_BUS) are left alone.
+    $classes = @('Keyboard', 'Mouse', 'HIDClass')
+    if (-not $KeepBluetooth) { $classes += 'Bluetooth' }
+    $order = @{ Keyboard = 0; Mouse = 1; HIDClass = 2; Bluetooth = 3 }
+    return @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+        Where-Object { ($classes -contains $_.Class) -and ($_.InstanceId -notmatch '^(ROOT|TERMINPUT_BUS|SWD)\\') } |
+        Sort-Object @{ Expression = { $order[[string]$_.Class] } }, InstanceId)
+}
+
+function Test-DeviceDisabled {
+    param($Device)
+    foreach ($name in 'Problem', 'ConfigManagerErrorCode') {
+        $p = $Device.PSObject.Properties[$name]
+        if ($p -and ("$($p.Value)" -match '^(22|CM_PROB_DISABLED)$')) { return $true }
+    }
+    return $false
+}
+
+# ================================================================== main
+
+if (-not $script:DryRun) {
+    if (-not (Test-Path -LiteralPath $script:Dir)) { [void](New-Item -ItemType Directory -Path $script:Dir -Force) }
+    if (-not (Test-Path -LiteralPath $script:StatusDir)) { [void](New-Item -ItemType Directory -Path $script:StatusDir -Force) }
+}
+Write-Log ("=== Install-StationKiosk start (user={0}, browser={1}, volume={2}, whatif={3})" -f $KioskUser, $Browser, $Volume, $script:DryRun)
+
+# ---- preconditions (nothing is changed before these pass)
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-Log 'Must run as SYSTEM or an elevated administrator.' 'ERROR'; exit 2 }
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Write-Log 'Run this in 64-bit PowerShell (not the x86 one).' 'ERROR'; exit 2 }
+if ($KioskUser -ieq $env:USERNAME) { Write-Log 'The kiosk user must not be the account running this script.' 'ERROR'; exit 2 }
+
+$uri = $null
+if (-not [Uri]::TryCreate($StationUrl, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $StationUrl -match '[\s"''`]') {
+    Write-Log 'StationUrl must be an absolute https:// URL without spaces or quotes (camera and microphone need a secure origin).' 'ERROR'; exit 2
+}
+$origin = $uri.GetLeftPart([UriPartial]::Authority)
+$maskedUrl = Get-MaskedUrl $uri
+Write-Log "Station origin: $origin   URL: $maskedUrl"
+
+$os = Get-CimInstance -ClassName Win32_OperatingSystem
+Write-Log "OS: $($os.Caption) build $($os.BuildNumber)"
+if ($os.Caption -match 'Home') { Write-Log 'Windows Home detected. This kit was designed for Pro. Policy behaviour on Home is not verified.' 'WARN' }
+
+$browserPath = Find-BrowserPath $Browser
+if (-not $browserPath) { Write-Log "$Browser is not installed machine-wide on this PC." 'ERROR'; exit 2 }
+Write-Log "Browser: $browserPath"
+
+$mesh = Get-MeshService
+$meshOk = ($mesh -and $mesh.State -eq 'Running')
+if ($mesh) {
+    Write-Log "MeshAgent service: '$($mesh.Name)' state=$($mesh.State) startmode=$($mesh.StartMode)"
+    if ($mesh.StartMode -ne 'Auto') { Write-Log "MeshAgent start mode is $($mesh.StartMode), not Auto. Fix that before locking input." 'WARN' }
+} else { Write-Log "MeshAgent service not found (looked for '$MeshServiceName' and for a service running MeshAgent.exe)." 'WARN' }
+if (-not $meshOk -and -not $SkipInputLock) {
+    Write-Log 'MeshAgent is missing or not running. Refusing to continue: locking input would make this PC unreachable. Fix the agent, or run without -LockInput to apply everything except the input lock.' 'ERROR'
+    exit 3
+}
+$meshName = $MeshServiceName
+if ($mesh) { $meshName = $mesh.Name }
+
+$script:State = Import-State
+$script:State.KioskUser = $KioskUser
+$script:State.Browser = $Browser
+$script:State.Origin = $origin
+$script:State.StationUrl = $StationUrl
+$script:State.Volume = $Volume
+$script:State.MeshServiceName = $meshName
+
+if ($Browser -eq 'Edge') {
+    # NOT Edge's own kiosk mode (--kiosk --edge-kiosk-type=...): that runs InPrivate, and the
+    # station page must keep its device secret (localStorage) across restarts, or the link,
+    # bound to that secret, refuses this very PC ("registered to another device"). A full-screen
+    # app window on the kiosk user's normal, persistent profile instead. Nothing can exit it:
+    # there is no local input. Chromium switches (--app, --start-fullscreen); test on the pilot.
+    $browserArgs = @("--app=$StationUrl", '--start-fullscreen', '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble')
+} else {
+    # Switch names taken from chrome/common/chrome_switches.h in the Chromium source.
+    $browserArgs = @('--kiosk', '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble', $StationUrl)
+}
+
+# ---- 1. files
+Invoke-Step 'Kit files (watchdog, volume helper, config)' {
+    if ($script:DryRun) { Write-Log "write $script:WatchdogFile, $script:GuardFile, $script:ConfigFile, compile $script:TickExe" 'WHATIF'; return }
+    $utf8 = New-Object System.Text.UTF8Encoding($true)
+    [System.IO.File]::WriteAllText($script:WatchdogFile, $WatchdogSource, $utf8)
+    [System.IO.File]::WriteAllText($script:GuardFile, $GuardSource, $utf8)
+    $cfg = [ordered]@{ StationUrl = $StationUrl; BrowserPath = $browserPath; BrowserArgs = $browserArgs; Volume = $Volume }
+    [System.IO.File]::WriteAllText($script:ConfigFile, ($cfg | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+
+    $tmp = Join-Path $script:Dir ('tick-{0}.exe' -f ([Guid]::NewGuid().ToString('N')))
+    Add-Type -TypeDefinition $TickSource -OutputAssembly $tmp -OutputType WindowsApplication -ErrorAction Stop
+    # The old helper may be running (it is the kiosk user's shell). A running exe cannot be overwritten but can be renamed.
+    Get-ChildItem -LiteralPath $script:Dir -Filter 'StationKioskTick.old-*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    $moved = $false
+    for ($i = 0; $i -lt 4 -and -not $moved; $i++) {
+        try { Move-Item -LiteralPath $tmp -Destination $script:TickExe -Force -ErrorAction Stop; $moved = $true }
+        catch {
+            try { Rename-Item -LiteralPath $script:TickExe -NewName ('StationKioskTick.old-{0}.exe' -f ([Guid]::NewGuid().ToString('N'))) -ErrorAction Stop } catch { Start-Sleep -Milliseconds 700 }
+        }
+    }
+    if (-not $moved) { throw "Could not replace $script:TickExe (in use)." }
+    Write-Log "Compiled $script:TickExe"
+}
+
+# ---- 2. kiosk user
+$script:Password = $null
+Invoke-Step "Local standard user '$KioskUser' with a random password" {
+    if ($script:DryRun) { Write-Log "create or reset local user $KioskUser (random 32 character password, never expires), member of Users only" 'WHATIF'; return }
+    $script:Password = New-RandomPassword 32
+    $secure = ConvertTo-SecureString -String $script:Password -AsPlainText -Force
+    $user = Get-LocalUser -Name $KioskUser -ErrorAction SilentlyContinue
+    if (-not $user) {
+        $user = New-LocalUser -Name $KioskUser -Password $secure -FullName 'Station kiosk' -Description 'StationKiosk auto-logon account' -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires
+        if (-not $script:State.KioskSid) { $script:State.UserCreated = $true }
+        Write-Log "Created user $KioskUser"
+    } else {
+        Set-LocalUser -Name $KioskUser -Password $secure -PasswordNeverExpires $true -UserMayChangePassword $false
+        Enable-LocalUser -Name $KioskUser
+        Write-Log "User $KioskUser already exists: password reset"
+    }
+    $sid = $user.SID.Value
+    $script:State.KioskSid = $sid
+    $users = @(Get-LocalGroupMember -SID 'S-1-5-32-545' -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -eq $sid })
+    if ($users.Count -eq 0) {
+        try { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $sid -ErrorAction Stop }
+        catch { if ("$($_.FullyQualifiedErrorId)" -notmatch 'MemberExists') { throw } }
+    }
+    $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -eq $sid })
+    if ($admins.Count -gt 0) { Remove-LocalGroupMember -SID 'S-1-5-32-544' -Member $sid; Write-Log "Removed $KioskUser from Administrators" 'WARN' }
+    Set-DirectoryAcl -Path $script:Dir -KioskSid $sid -KioskRights 'ReadAndExecute'
+    Set-DirectoryAcl -Path $script:StatusDir -KioskSid $sid -KioskRights 'Modify'
+    Save-State
+}
+
+# ---- 3. automatic logon (password in an LSA secret, not in the registry)
+Invoke-Step 'Automatic logon (LSA secret, no plaintext DefaultPassword)' {
+    $wl = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    if ($script:DryRun) { Write-Log 'store LSA secret DefaultPassword' 'WHATIF' }
+    else {
+        if (-not $script:Password) { throw 'No password available (user step failed).' }
+        Add-Type -TypeDefinition $NativeSource -ErrorAction Stop
+        [StationKioskNative.Lsa]::Store('DefaultPassword', $script:Password)
+    }
+    Set-Reg HKLM $wl 'AutoAdminLogon' '1' 'String' 'Autologon'
+    Set-Reg HKLM $wl 'DefaultUserName' $KioskUser 'String' 'Autologon'
+    Set-Reg HKLM $wl 'DefaultDomainName' $env:COMPUTERNAME 'String' 'Autologon'
+    Remove-Reg HKLM $wl 'DefaultPassword' 'Autologon' -NoRecordOldValue
+    Remove-Reg HKLM $wl 'AutoLogonCount' 'Autologon'
+    $script:Password = $null
+}
+
+# ---- 4. kiosk user's own settings (custom shell, Ctrl+Alt+Del options, notifications)
+$shellCommand = '{0} {1} {2} {3} stay' -f $script:TickExe, $Volume, $script:VolumeStatus, $script:WatchdogFile
+if ($script:TickExe -match '\s') { $shellCommand = '"{0}" {1} "{2}" "{3}" stay' -f $script:TickExe, $Volume, $script:VolumeStatus, $script:WatchdogFile }
+if (-not $script:DryRun -and -not (Test-Path -LiteralPath $script:TickExe)) {
+    # Helper did not compile (already logged as an error): start the watchdog directly so the page still comes up.
+    $shellCommand = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $script:WatchdogFile
+}
+Invoke-Step 'Kiosk user settings (custom shell instead of Explorer, no Task Manager, no lock, no toasts)' {
+    if (-not $script:DryRun) { Add-Type -TypeDefinition $NativeSource -ErrorAction SilentlyContinue }
+    Mount-KioskHive
+    try {
+        $sys = 'Software\Microsoft\Windows\CurrentVersion\Policies\System'
+        $exp = 'Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'
+        Set-Reg KIOSK $sys 'Shell' $shellCommand 'String' 'Kiosk'                 # policy "Custom User Interface" (WinLogon.admx)
+        Set-Reg KIOSK $sys 'DisableTaskMgr' 1 'DWord' 'Kiosk'                     # CtrlAltDel.admx
+        Set-Reg KIOSK $sys 'DisableLockWorkstation' 1 'DWord' 'Kiosk'
+        Set-Reg KIOSK $sys 'DisableChangePassword' 1 'DWord' 'Kiosk'
+        Set-Reg KIOSK $exp 'NoLogoff' 1 'DWord' 'Kiosk'
+        Set-Reg KIOSK $exp 'NoClose' 1 'DWord' 'Kiosk'                            # StartMenu.admx
+        Set-Reg KIOSK $exp 'NoWinKeys' 1 'DWord' 'Kiosk'                          # WindowsExplorer.admx
+        Set-Reg KIOSK 'Software\Policies\Microsoft\Windows\Control Panel\Desktop' 'ScreenSaveActive' '0' 'String' 'Kiosk'
+        Set-Reg KIOSK 'Control Panel\Desktop' 'ScreenSaveActive' '0' 'String' 'Kiosk'
+        Set-Reg KIOSK 'Software\Policies\Microsoft\Windows\Explorer' 'DisableNotificationCenter' 1 'DWord' 'Kiosk'
+        Set-Reg KIOSK 'Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications' 'NoToastApplicationNotification' 1 'DWord' 'Kiosk'
+        $cc = 'Software\Policies\Microsoft\Windows\CloudContent'
+        Set-Reg KIOSK $cc 'DisableWindowsSpotlightFeatures' 1 'DWord' 'Kiosk'
+        Set-Reg KIOSK $cc 'DisableWindowsSpotlightWindowsWelcomeExperience' 1 'DWord' 'Kiosk'
+        Set-Reg KIOSK $cc 'DisableTailoredExperiencesWithDiagnosticData' 1 'DWord' 'Kiosk'
+        # Not an official policy (see README "Not verified"): the "finish setting up your device" switch in Settings.
+        Set-Reg KIOSK 'Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement' 'ScoobeSystemSettingEnabled' 0 'DWord' 'Kiosk'
+        # Accessibility keyboard shortcuts off (values not documented by Microsoft, see README "Not verified").
+        Set-Reg KIOSK 'Control Panel\Accessibility\StickyKeys' 'Flags' '506' 'String' 'Kiosk'
+        Set-Reg KIOSK 'Control Panel\Accessibility\Keyboard Response' 'Flags' '122' 'String' 'Kiosk'
+        Set-Reg KIOSK 'Control Panel\Accessibility\ToggleKeys' 'Flags' '58' 'String' 'Kiosk'
+    } finally { Dismount-KioskHive }
+    # Same accessibility shortcuts for the logon screen (HKEY_USERS\.DEFAULT).
+    Set-Reg DEFAULT 'Control Panel\Accessibility\StickyKeys' 'Flags' '506' 'String' 'Machine'
+    Set-Reg DEFAULT 'Control Panel\Accessibility\Keyboard Response' 'Flags' '122' 'String' 'Machine'
+    Set-Reg DEFAULT 'Control Panel\Accessibility\ToggleKeys' 'Flags' '58' 'String' 'Machine'
+}
+
+# ---- 5. browser policies (both browsers; names verified against Microsoft Learn and the Chromium policy definitions)
+Invoke-Step 'Browser policies (Edge and Chrome, machine level)' {
+    $common = [ordered]@{
+        AutoplayAllowed = 1; TranslateEnabled = 0; PasswordManagerEnabled = 0; DefaultNotificationsSetting = 2
+        DeveloperToolsAvailability = 2; PrintingEnabled = 0; DownloadRestrictions = 3; BrowserSignin = 0
+        SyncDisabled = 1; DefaultBrowserSettingEnabled = 0; BackgroundModeEnabled = 0; BrowserGuestModeEnabled = 0
+        DefaultGeolocationSetting = 2
+    }
+    $edgeOnly = [ordered]@{
+        HideFirstRunExperience = 1; HideRestoreDialogEnabled = 1; StartupBoostEnabled = 0; BrowserAddProfileEnabled = 0
+        ShowRecommendationsEnabled = 0; UserFeedbackAllowed = 0; EdgeShoppingAssistantEnabled = 0; HubsSidebarEnabled = 0
+        PersonalizationReportingEnabled = 0
+    }
+    $chromeOnly = [ordered]@{ BrowserAddPersonEnabled = 0; PromotionsEnabled = 0; MetricsReportingEnabled = 0 }
+    $targets = @(
+        @{ Root = 'SOFTWARE\Policies\Microsoft\Edge'; Extra = $edgeOnly },
+        @{ Root = 'SOFTWARE\Policies\Google\Chrome'; Extra = $chromeOnly }
+    )
+    foreach ($t in $targets) {
+        foreach ($name in $common.Keys) { Set-Reg HKLM $t.Root $name $common[$name] 'DWord' 'Browser' }
+        foreach ($name in $t.Extra.Keys) { Set-Reg HKLM $t.Root $name $t.Extra[$name] 'DWord' 'Browser' }
+        # WindowManagementAllowedForUrls: lets the station page read the attached monitors
+        # (getScreenDetails) without a prompt, so it can report an unplugged or swapped monitor.
+        foreach ($list in 'VideoCaptureAllowedUrls', 'AudioCaptureAllowedUrls', 'AutoplayAllowlist', 'WindowManagementAllowedForUrls') {
+            Add-RegListValue HKLM ("{0}\{1}" -f $t.Root, $list) $origin 'Browser'
+        }
+    }
+}
+
+# ---- 6. machine policies: power, lock screen, first-logon prompts, Windows Update
+Invoke-Step 'Machine policies (power buttons, never sleep, no lock screen, update active hours)' {
+    $ps = 'SOFTWARE\Policies\Microsoft\Power\PowerSettings'
+    $powerSettings = @(
+        '7648EFA3-DD9C-4E3E-B566-50F929386280',   # power button action: 0 = take no action
+        '96996BC0-AD50-47EC-923B-6F41874DD9EB',   # sleep button action
+        '5CA83367-6E45-459F-A27B-476B1D01C936',   # lid close action
+        '29F6C1DB-86DA-48C5-9FDB-F2B67B1F44DA',   # sleep timeout: 0 = never
+        '9D7815A6-7EE4-497E-8888-515A05F02364',   # hibernate timeout
+        '3C0BC021-C8A8-4E07-A973-6B14CBCB2B7E',   # display off timeout
+        '0e796bdb-100d-47d6-a2d5-f7d2daa51f51'    # require a password on wake: 0 = no
+    )
+    foreach ($g in $powerSettings) {
+        Set-Reg HKLM "$ps\$g" 'ACSettingIndex' 0
+        Set-Reg HKLM "$ps\$g" 'DCSettingIndex' 0
+    }
+    $pol = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Set-Reg HKLM $pol 'HideFastUserSwitching' 1
+    Set-Reg HKLM $pol 'EnableFirstLogonAnimation' 0
+    Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\Windows\Personalization' 'NoLockScreen' 1
+    Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\Windows\System' 'DisableLockScreenAppNotifications' 1
+    Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\Windows\OOBE' 'DisablePrivacyExperience' 1
+    Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1
+    Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableSoftLanding' 1
+    $wu = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    Set-Reg HKLM $wu 'SetActiveHours' 1
+    Set-Reg HKLM $wu 'ActiveHoursStart' $ActiveHoursStart
+    Set-Reg HKLM $wu 'ActiveHoursEnd' $ActiveHoursEnd
+
+    if ($script:DryRun) { Write-Log 'powercfg /change (monitor, standby, hibernate timeouts = 0) and powercfg /hibernate off' 'WHATIF' }
+    else {
+        if ($null -eq $script:State.HibernateWasEnabled) {
+            $k = $script:HKLM.OpenSubKey('SYSTEM\CurrentControlSet\Control\Power')
+            if ($k) { $script:State.HibernateWasEnabled = ([int]$k.GetValue('HibernateEnabled', 0) -eq 1); $k.Close() }
+        }
+        foreach ($a in 'monitor-timeout-ac', 'monitor-timeout-dc', 'standby-timeout-ac', 'standby-timeout-dc', 'hibernate-timeout-ac', 'hibernate-timeout-dc') {
+            $r = Invoke-Native 'powercfg.exe' "/change $a 0"
+            if ($r.ExitCode -ne 0) { Write-Log "powercfg /change $a 0 -> $($r.Output)" 'WARN' }
+        }
+        $r = Invoke-Native 'powercfg.exe' '/hibernate off'
+        if ($r.ExitCode -ne 0) { Write-Log "powercfg /hibernate off -> $($r.Output)" 'WARN' }
+    }
+}
+
+# ---- 7. scheduled tasks
+Invoke-Step 'Scheduled tasks (volume every minute in the kiosk session, MeshAgent guard as SYSTEM)' {
+    if ($script:DryRun) { Write-Log "register tasks $($script:TaskPath)Volume and $($script:TaskPath)MeshGuard" 'WHATIF'; return }
+    if (-not (Test-Path -LiteralPath $script:TickExe)) { throw 'Volume helper was not compiled.' }
+    $account = "$env:COMPUTERNAME\$KioskUser"
+    $everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $account
+    $action = New-ScheduledTaskAction -Execute $script:TickExe -Argument ('{0} "{1}" "{2}"' -f $Volume, $script:VolumeStatus, $script:WatchdogFile)
+    $prin = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+    $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    $task = New-ScheduledTask -Action $action -Trigger @($atLogon, $everyMinute) -Principal $prin -Settings $set -Description 'StationKiosk: set volume, unmute, keep the watchdog alive'
+    [void](Register-ScheduledTask -TaskName 'Volume' -TaskPath $script:TaskPath -InputObject $task -Force)
+
+    $every5 = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $atBoot = New-ScheduledTaskTrigger -AtStartup
+    $gAction = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -ServiceName "{1}"' -f $script:GuardFile, $meshName)
+    $gPrin = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    $gTask = New-ScheduledTask -Action $gAction -Trigger @($atBoot, $every5) -Principal $gPrin -Settings $set -Description 'StationKiosk: start the MeshAgent service if it is stopped'
+    [void](Register-ScheduledTask -TaskName 'MeshGuard' -TaskPath $script:TaskPath -InputObject $gTask -Force)
+
+    foreach ($t in 'Volume', 'MeshGuard') { if ($script:State.Tasks -notcontains $t) { [void]$script:State.Tasks.Add($t) } }
+    Save-State
+}
+
+# ---- 8. input lock (last, and only if everything above worked and MeshAgent is running)
+if ($SkipInputLock) {
+    Write-Log 'Input lock not applied (it is opt-in: pass -LockInput).'; Add-Summary 'SKIP' 'Input lock (not requested; pass -LockInput to apply it)'
+} elseif ($script:Errors -gt 0) {
+    Write-Log 'Input lock skipped because earlier steps failed. Fix the errors and run again.' 'WARN'; Add-Summary 'SKIP' 'Input lock (earlier errors)'
+} else {
+    Invoke-Step 'Input lock (device installation restrictions, disable keyboards, mice, HID, Bluetooth, PS/2)' {
+        $again = Get-MeshService
+        if (-not $again -or $again.State -ne 'Running') { throw 'MeshAgent is not running any more. Input lock refused.' }
+
+        if (-not $script:DryRun) {
+            try { Checkpoint-Computer -Description 'Before StationKiosk input lock' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop; Write-Log 'System restore point created.' }
+            catch { Write-Log "No restore point created (System Restore may be off): $($_.Exception.Message)" 'WARN' }
+        }
+
+        # Policy "Prevent installation of devices using drivers that match these device setup classes"
+        # with "also apply to matching devices that are already installed" (DeviceInstallation.admx).
+        $restr = 'SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'
+        Set-Reg HKLM $restr 'DenyDeviceClasses' 1 'DWord' 'Input'
+        Set-Reg HKLM $restr 'DenyDeviceClassesRetroactive' 1 'DWord' 'Input'
+        $deny = @($ClassKeyboard, $ClassMouse, $ClassHID)
+        if (-not $KeepBluetooth) { $deny += $ClassBluetooth }
+        foreach ($g in $deny) { Add-RegListValue HKLM "$restr\DenyDeviceClasses" $g 'Input' }
+        Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\TabletPC' 'TurnOffTouchInput' 1 'DWord' 'Input'    # TouchInput.admx
+        if (-not $AllowRemovableStorage) {
+            Set-Reg HKLM 'SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices' 'Deny_All' 1 'DWord' 'Input'   # RemovableStorage.admx
+        }
+        # PS/2 port driver off at next boot (4 = disabled). Not from Microsoft documentation, see README "Not verified".
+        $i8042 = $script:HKLM.OpenSubKey('SYSTEM\CurrentControlSet\Services\i8042prt')
+        if ($i8042) { $i8042.Close(); Set-Reg HKLM 'SYSTEM\CurrentControlSet\Services\i8042prt' 'Start' 4 'DWord' 'Input' }
+
+        $devices = Get-InputDevices
+        $todo = New-Object System.Collections.ArrayList
+        foreach ($d in $devices) {
+            if (Test-DeviceDisabled $d) { continue }     # already disabled before us: not ours to re-enable later
+            $known = $false
+            foreach ($r in $script:State.DisabledDevices) { if ($r.InstanceId -eq $d.InstanceId) { $known = $true } }
+            if (-not $known) {
+                [void]$script:State.DisabledDevices.Add(@{ InstanceId = [string]$d.InstanceId; Class = [string]$d.Class; FriendlyName = [string]$d.FriendlyName; StatusBefore = [string]$d.Status; Result = 'pending' })
+            }
+            [void]$todo.Add($d)
+        }
+        if ($script:DryRun) {
+            foreach ($d in $todo) { Write-Log "disable [$($d.Class)] $($d.FriendlyName)  $($d.InstanceId)" 'WHATIF' }
+            return
+        }
+        # Requirement: the restore record is on disk before the first device is disabled.
+        $script:State.InputLocked = $true
+        Save-State
+        Write-Log "Restore record saved. Disabling $($todo.Count) device(s)."
+
+        foreach ($d in $todo) {
+            $result = 'disabled'
+            try { Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction Stop }
+            catch {
+                $r = Invoke-Native 'pnputil.exe' ('/disable-device "{0}"' -f $d.InstanceId)
+                if ($r.ExitCode -eq 0) { $result = 'disabled (pnputil)' }
+                else { $result = 'not disabled now: ' + $_.Exception.Message; Write-Log "[$($d.Class)] $($d.InstanceId): $result (the class policy and the reboot still apply)" 'WARN' }
+            }
+            foreach ($r in $script:State.DisabledDevices) { if ($r.InstanceId -eq $d.InstanceId) { $r.Result = $result } }
+            Write-Log "[$($d.Class)] $($d.FriendlyName) -> $result"
+        }
+        Save-State
+    }
+}
+
+Save-State
+
+# ---- summary
+Write-Host ''
+Write-Host '================ StationKiosk summary ================'
+foreach ($s in $script:Summary) { Write-Host $s }
+Write-Host ("Kiosk user     : {0}" -f $KioskUser)
+Write-Host ("Browser        : {0}" -f $browserPath)
+Write-Host ("Station URL    : {0}" -f $maskedUrl)
+Write-Host ("Volume         : {0}" -f $Volume)
+Write-Host ("MeshAgent      : {0}" -f $(if ($meshOk) { "running ('$meshName')" } else { 'NOT RUNNING' }))
+Write-Host ("Restore record : {0}" -f $script:StateFile)
+Write-Host ("Log            : {0}" -f $script:LogFile)
+Write-Host ("Errors: {0}   Warnings: {1}" -f $script:Errors, $script:Warnings)
+if ($script:DryRun) { Write-Host 'WHATIF run: nothing was changed.' }
+elseif ($script:Errors -eq 0) { Write-Host 'A reboot is required. After it the PC logs on as the kiosk user and shows the station page. Then run Test-StationKiosk.ps1.' }
+else { Write-Host 'Finished WITH ERRORS. Read the log, fix, and run again. To undo: Uninstall-StationKiosk.ps1.' }
+Write-Host '======================================================'
+
+if ($Reboot -and -not $script:DryRun -and $script:Errors -eq 0) {
+    Write-Log 'Restarting in 15 seconds (-Reboot).'
+    [void](Invoke-Native 'shutdown.exe' '/r /t 15 /c "StationKiosk install"')
+}
+if ($script:Errors -gt 0) { exit 1 }
+exit 0

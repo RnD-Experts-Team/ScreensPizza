@@ -3,6 +3,7 @@ namespace App\Services;
 
 use App\Models\ScreenUsageSegment;
 use App\Models\Station;
+use App\Models\StationWitnessSegment;
 use Carbon\CarbonImmutable;
 use DateTimeImmutable;
 use DateTimeZone;
@@ -28,7 +29,8 @@ use Illuminate\Support\Facades\DB;
 class ScreenUsageReport
 {
     /** Only these kinds of seconds per manager are kept; see build(). */
-    private const LISTS = ['session', 'pip', 'visible', 'no_face', 'covered', 'camera', 'mic', 'dead', 'talk_all'];
+    private const LISTS = ['session', 'pip', 'visible', 'no_face', 'covered', 'unverified', 'camera', 'mic', 'dead', 'talk_all',
+        'tab_hidden', 'virtual', 'static'];
 
     /** The durations and counts of a dailyRows() row, as stored in screen_usage_daily. */
     public const METRICS = ['on_screen', 'present', 'away', 'no_face', 'covered', 'camera_off', 'mic_open',
@@ -98,8 +100,90 @@ class ScreenUsageReport
         // One order whichever way each day was read, so ties come out the same.
         usort($partials, fn (array $x, array $y) => [$x[0], $x[1]] <=> [$y[0], $y[1]]);
 
-        return ['range' => ['from' => $from->toIso8601String(), 'to' => $to->toIso8601String(), 'tz' => $tz]]
-            + $this->finalize($stores, $partials, $userIds, $tz);
+        $report = $this->finalize($stores, $partials, $userIds, $tz);
+
+        // What each station itself witnessed over the range, and the state of its link.
+        $witness = $this->witness(array_keys($stores), $from->getTimestamp(), $to->getTimestamp());
+        $links = Station::whereIn('id', array_column($report['screens'], 'station_id'))->get()->keyBy('id');
+        $report['screens'] = array_map(function (array $screen) use ($witness, $links) {
+            $w = $witness[$screen['station_id']] ?? [];
+            $link = $links[$screen['station_id']] ?? null;
+
+            return $screen + [
+                'online' => $this->total($w['online'] ?? []),
+                'shown' => $this->total($w['shown'] ?? []),
+                'hidden' => $this->total($w['hidden'] ?? []),
+                'heard' => $this->total($w['heard'] ?? []),
+                'silent' => $this->total($w['silent'] ?? []),
+                'covered' => $this->total($w['covered'] ?? []),
+                'camera_missing' => $this->total($w['camera_missing'] ?? []),
+                'mic_missing' => $this->total($w['mic_missing'] ?? []),
+                // Online with no verdict on the page or the speaker: the check could not run.
+                'unchecked_display' => $this->total($this->subtract($this->subtract($w['online'] ?? [], $w['shown'] ?? []), $w['hidden'] ?? [])),
+                'unchecked_audio' => $this->total($this->subtract($this->subtract($w['online'] ?? [], $w['heard'] ?? []), $w['silent'] ?? [])),
+                'device_bound_at' => $link?->device_bound_at?->toIso8601String(),
+                'rejected_joins' => (int) ($link?->rejected_joins ?? 0),
+                'last_rejected_at' => $link?->last_rejected_at?->toIso8601String(),
+            ];
+        }, $report['screens']);
+
+        return ['range' => ['from' => $from->toIso8601String(), 'to' => $to->toIso8601String(), 'tz' => $tz]] + $report;
+    }
+
+    /**
+     * What the stations themselves reported over [fromTs, toTs): per station, the merged
+     * intervals it was `online`, its page `shown` / `hidden`, its speaker `heard` / `silent`
+     * and its camera `covered`. A station with no rows has not witnessed anything (it still
+     * runs the old page): time there is neither delivered nor blocked.
+     *
+     * @param  array<int>  $storeIds
+     * @return array<int, array<string, list<array{0:int,1:int}>>>  station id => key => intervals
+     */
+    private function witness(array $storeIds, int $fromTs, int $toTs): array
+    {
+        $out = [];
+        $query = StationWitnessSegment::query()->toBase()
+            ->whereIn('store_id', $storeIds)
+            ->where('started_at', '<', Carbon::createFromTimestamp($toTs, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp($fromTs, 'UTC'))
+            ->select(['station_id', 'kind', 'state', 'started_at', 'ended_at']);
+
+        foreach ($query->cursor() as $s) {
+            $key = match (true) {
+                $s->kind === 'online' => 'online',
+                $s->kind === 'camera' => ['covered' => 'covered', 'missing' => 'camera_missing'][$s->state] ?? null,
+                $s->kind === 'mic' => 'mic_missing',
+                default => $s->state,
+            };
+            if ($key === null) {
+                continue;
+            }
+            $a = max(Carbon::parse($s->started_at, 'UTC')->getTimestamp(), $fromTs);
+            $b = min(Carbon::parse($s->ended_at, 'UTC')->getTimestamp(), $toTs);
+            if ($b > $a) {
+                $out[(int) $s->station_id][$key][] = [$a, $b];
+            }
+        }
+
+        foreach ($out as $station => $lists) {
+            $lists = array_map([$this, 'merge'], $lists);
+            // One answer per moment: a page reported both ways counts as hidden, a speaker as silent.
+            if (isset($lists['shown'], $lists['hidden'])) {
+                $lists['shown'] = $this->subtract($lists['shown'], $lists['hidden']);
+            }
+            if (isset($lists['heard'], $lists['silent'])) {
+                $lists['heard'] = $this->subtract($lists['heard'], $lists['silent']);
+            }
+            $out[$station] = $lists;
+        }
+
+        return $out;
+    }
+
+    /** a ∩ b, both merged. */
+    private function intersect(array $a, array $b): array
+    {
+        return $b === [] ? [] : $this->subtract($a, $this->subtract($a, $b));
     }
 
     /**
@@ -193,7 +277,8 @@ class ScreenUsageReport
             $u = &$users[$uid];
             if ($u === null) {
                 $u = ['name' => null, 'stores' => [], 'last_seen' => 0, 'kicks' => 0, 'talking' => 0.0, 'talk_all_talking' => 0.0,
-                    'lists' => array_fill_keys(self::LISTS, []), 'by_store' => [], 'main' => [], 'station_mic' => [], 'station_cam' => []];
+                    'lists' => array_fill_keys(self::LISTS, []), 'by_store' => [], 'main' => [], 'station_mic' => [], 'station_cam' => [],
+                    'station_visible' => [], 'mic_spans' => []];
             }
             $u['name'] = $s->user_name ?: $u['name'];
             $storeId = (int) $s->store_id;
@@ -225,11 +310,14 @@ class ScreenUsageReport
                         break;
                     case 'camera':
                         $u['lists']['camera'][] = $iv;
-                        if (in_array($s->state, ['visible', 'no_face', 'covered'], true)) {
+                        if (in_array($s->state, ['visible', 'no_face', 'covered', 'unverified'], true)) {
                             $u['lists'][$s->state][] = $iv;
                         }
                         if ($s->state === 'visible') {
                             $u['by_store'][$storeId]['visible'][] = $iv;
+                            if ($station !== null) {
+                                $u['station_visible'][$station][] = $iv;
+                            }
                         }
                         if ($station !== null) {
                             $u['station_cam'][$station][] = $iv;
@@ -244,7 +332,17 @@ class ScreenUsageReport
                         $u['by_store'][$storeId]['talking'] = ($u['by_store'][$storeId]['talking'] ?? 0) + $talk;
                         if ($station !== null) {
                             $u['station_mic'][$station][] = $iv;
+                            $u['mic_spans'][] = [$a, $b, $talk, $station];
                         }
+                        break;
+                    case 'tab':
+                        $u['lists']['tab_hidden'][] = $iv;
+                        break;
+                    case 'device':
+                        $u['lists']['virtual'][] = $iv;
+                        break;
+                    case 'liveness':
+                        $u['lists']['static'][] = $iv;
                         break;
                     case 'talk_all':
                         $u['lists']['talk_all'][] = $iv;
@@ -255,10 +353,32 @@ class ScreenUsageReport
             unset($u);
         }
 
+        $witness = $users === [] ? [] : $this->witness(array_keys($stores), $fromTs, $toTs);
+
         $out = [];
         foreach ($users as $uid => $u) {
             $sets = $this->derive($u['lists']);
             $t = fn (array $ivs) => $this->total($ivs);
+
+            // Checked against the station: present while its page was really on screen
+            // (delivered) or covered (blocked), talking while its speaker was really audible
+            // (heard) or not (unheard). Seen by two stations at once, the better answer wins.
+            $delivered = [];
+            $blocked = [];
+            foreach ($u['station_visible'] as $station => $ivs) {
+                $ivs = $this->merge($ivs);
+                array_push($delivered, ...$this->intersect($ivs, $witness[$station]['shown'] ?? []));
+                array_push($blocked, ...$this->intersect($ivs, $witness[$station]['hidden'] ?? []));
+            }
+            $delivered = $this->intersect($this->merge($delivered), $sets['present']);
+            $blocked = $this->subtract($this->intersect($this->merge($blocked), $sets['present']), $delivered);
+
+            $heard = 0.0;
+            $unheard = 0.0;
+            foreach ($u['mic_spans'] as [$a, $b, $talk, $station]) {
+                $heard += $talk * $t($this->intersect([[$a, $b]], $witness[$station]['heard'] ?? [])) / ($b - $a);
+                $unheard += $talk * $t($this->intersect([[$a, $b]], $witness[$station]['silent'] ?? [])) / ($b - $a);
+            }
             $perStation = fn (array $byStation) => array_map(fn (array $ivs) => $t($this->merge($ivs)), $byStation);
             $micOpen = $t($sets['mic_open']);
 
@@ -301,6 +421,14 @@ class ScreenUsageReport
                     'talk_all' => $t($sets['talk_all']),
                     'talk_all_talking' => $u['talk_all_talking'],
                     'pip' => $t($sets['pip']),
+                    'present_delivered' => $t($delivered),
+                    'present_blocked' => $t($blocked),
+                    'talking_heard' => $heard,
+                    'talking_unheard' => $unheard,
+                    'unverified' => $t($sets['unverified']),
+                    'present_tab_hidden' => $t($sets['present_tab_hidden']),
+                    'virtual_cam' => $t($sets['virtual_cam']),
+                    'static_face' => $t($sets['static_face']),
                 ],
                 'main' => $perStation($u['main']),
                 'station_mic' => $perStation($u['station_mic']),
@@ -406,7 +534,7 @@ class ScreenUsageReport
             }
         }
 
-        $camera = ['present' => 0, 'no_face' => 0, 'covered' => 0, 'off' => 0];
+        $camera = ['present' => 0, 'no_face' => 0, 'covered' => 0, 'unverified' => 0, 'off' => 0];
         $mic = ['talking' => 0, 'silent' => 0, 'dead' => 0, 'off' => 0];
         $userRows = [];
         foreach ($users as $uid => $u) {
@@ -435,6 +563,15 @@ class ScreenUsageReport
                 'talk_all' => $m['talk_all'],
                 'talk_all_talking' => (int) round($m['talk_all_talking']),
                 'pip' => $m['pip'],
+                // Days stored before the stations reported have none of these.
+                'present_delivered' => $m['present_delivered'] ?? 0,
+                'present_blocked' => $m['present_blocked'] ?? 0,
+                'talking_heard' => (int) round(min($talking, $m['talking_heard'] ?? 0)),
+                'talking_unheard' => (int) round(min($talking, $m['talking_unheard'] ?? 0)),
+                'unverified' => $m['unverified'] ?? 0,
+                'present_tab_hidden' => $m['present_tab_hidden'] ?? 0,
+                'virtual_cam' => $m['virtual_cam'] ?? 0,
+                'static_face' => $m['static_face'] ?? 0,
                 'visits' => $u['visits'],
                 'kicks' => $u['kicks'],
                 'last_seen' => Carbon::createFromTimestamp($u['last_seen'])->toIso8601String(),
@@ -450,6 +587,7 @@ class ScreenUsageReport
             $camera['present'] += $row['present'];
             $camera['no_face'] += $row['no_face'];
             $camera['covered'] += $row['covered'];
+            $camera['unverified'] += $row['unverified'];
             $camera['off'] += $row['camera_off'];
             $mic['talking'] += $row['talking'];
             $mic['dead'] += $row['dead_mic'];
@@ -490,6 +628,14 @@ class ScreenUsageReport
                 'dead_mic' => $sum('dead_mic'),
                 'talk_all' => $sum('talk_all'),
                 'pip' => $sum('pip'),
+                'present_delivered' => $sum('present_delivered'),
+                'present_blocked' => $sum('present_blocked'),
+                'talking_heard' => $sum('talking_heard'),
+                'talking_unheard' => $sum('talking_unheard'),
+                'unverified' => $sum('unverified'),
+                'present_tab_hidden' => $sum('present_tab_hidden'),
+                'virtual_cam' => $sum('virtual_cam'),
+                'static_face' => $sum('static_face'),
                 'visits' => $sum('visits'),
                 'kicks' => $sum('kicks'),
                 'screens' => count($screens),
@@ -587,7 +733,7 @@ class ScreenUsageReport
                         break;
                     case 'camera':
                         $g['lists']['camera'][] = $iv;
-                        if (in_array($s->state, ['visible', 'no_face', 'covered'], true)) {
+                        if (in_array($s->state, ['visible', 'no_face', 'covered', 'unverified'], true)) {
                             $g['lists'][$s->state][] = $iv;
                         }
                         break;
@@ -614,7 +760,8 @@ class ScreenUsageReport
         $rows = [];
         foreach ($groups as $g) {
             $sets = $this->derive($g['lists']);
-            unset($sets['mic_off']);
+            // The daily rows keep build()'s original columns only.
+            unset($sets['mic_off'], $sets['unverified'], $sets['present_tab_hidden'], $sets['virtual_cam'], $sets['static_face']);
 
             // The parts this manager's time is cut into: one per main-tile station, plus the
             // rest (key ''). Without $byStation the rest is everything.
@@ -954,13 +1101,22 @@ class ScreenUsageReport
         $l = array_map([$this, 'merge'], $lists);
         $present = $l['visible'];
         $covered = $this->subtract($l['covered'], $present);
+        // Where tiles disagree about one moment: present, then covered, then unverified, then
+        // no face (the same order as the dashboard's live totals, lib/screen-usage/live-totals.ts).
+        $unverified = $this->subtract($this->subtract($l['unverified'], $present), $covered);
+        $noFace = $this->subtract($this->subtract($this->subtract($l['no_face'], $present), $covered), $unverified);
 
         return [
             'on_screen' => $l['session'],
             'present' => $present,
             'away' => $this->subtract($l['session'], $present),
             'covered' => $covered,
-            'no_face' => $this->subtract($this->subtract($l['no_face'], $present), $covered),
+            'no_face' => $noFace,
+            // Camera on and uncovered, but the face detector could not run: never present.
+            'unverified' => $unverified,
+            'present_tab_hidden' => $this->intersect($present, $l['tab_hidden']),
+            'virtual_cam' => $l['virtual'],
+            'static_face' => $this->intersect($present, $l['static']),
             'camera_off' => $this->subtract($l['session'], $l['camera']),
             'mic_open' => $l['mic'],
             'mic_off' => $this->subtract($l['session'], $l['mic']),

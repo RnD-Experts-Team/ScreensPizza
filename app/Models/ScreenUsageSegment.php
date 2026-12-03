@@ -8,8 +8,13 @@ class ScreenUsageSegment extends Model
 {
     use HasUlids;
 
-    public const KINDS = ['session', 'main', 'camera', 'mic', 'talk_all'];
-    public const STATES = ['visible', 'no_face', 'covered', 'open', 'dead'];
+    /**
+     * tab (hidden): the Screen Project tab is hidden. device (virtual): the camera is a
+     * virtual one. liveness (static): the face has not moved at all, as a photo.
+     */
+    public const KINDS = ['session', 'main', 'camera', 'mic', 'talk_all', 'tab', 'device', 'liveness'];
+    /** camera `unverified`: on and uncovered, but the face detector could not run. Never present. */
+    public const STATES = ['visible', 'no_face', 'covered', 'unverified', 'open', 'dead', 'hidden', 'virtual', 'static'];
     public const SURFACES = ['page', 'pip'];
 
     protected $fillable = [
