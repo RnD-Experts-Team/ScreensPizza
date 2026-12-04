@@ -365,13 +365,56 @@ namespace StationKioskNative
         private static extern int CreateProfile(string userSid, string userName, StringBuilder profilePath, uint cchProfilePath);
 
         // Returns the new profile path, or null when the profile already exists.
+        // The buffer is MAX_PATH (260) characters: with a larger one CreateProfile fails with
+        // "The stub received bad data" (RPC_X_BAD_STUB_DATA), as seen on Windows 11 build 26200.
         public static string Create(string sid, string userName)
         {
-            StringBuilder sb = new StringBuilder(520);
+            StringBuilder sb = new StringBuilder(260);
             int hr = CreateProfile(sid, userName, sb, (uint)sb.Capacity);
             if (hr == 0) { return sb.ToString(); }
             if (hr == unchecked((int)0x800700B7)) { return null; }
             throw new Win32Exception(hr);
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROFILEINFO
+        {
+            public int dwSize;
+            public int dwFlags;
+            public string lpUserName;
+            public string lpProfilePath;
+            public string lpDefaultPath;
+            public string lpServerName;
+            public string lpPolicyPath;
+            public IntPtr hProfile;
+        }
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool LogonUser(string user, string domain, string password, int logonType, int logonProvider, out IntPtr token);
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool LoadUserProfile(IntPtr token, ref PROFILEINFO info);
+        [DllImport("userenv.dll", SetLastError = true)]
+        private static extern bool UnloadUserProfile(IntPtr token, IntPtr profile);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        // The other way to get a profile: log the user on once and load their profile, which
+        // makes Windows create it exactly as a first sign-in would. Used when CreateProfile fails.
+        public static void CreateByLogon(string userName, string password)
+        {
+            IntPtr token;
+            // 2 = LOGON32_LOGON_INTERACTIVE, 0 = LOGON32_PROVIDER_DEFAULT; "." = this computer.
+            if (!LogonUser(userName, ".", password, 2, 0, out token)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            try
+            {
+                PROFILEINFO info = new PROFILEINFO();
+                info.dwSize = Marshal.SizeOf(typeof(PROFILEINFO));
+                info.dwFlags = 1; // PI_NOUI
+                info.lpUserName = userName;
+                if (!LoadUserProfile(token, ref info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                UnloadUserProfile(token, info.hProfile);
+            }
+            finally { CloseHandle(token); }
         }
     }
 }
@@ -667,9 +710,20 @@ function Mount-KioskHive {
     if ($k) { $k.Close(); $script:KioskMount = $sid; $script:KioskMountLoaded = $false; return }   # user is logged on
     $profilePath = Get-ProfilePath $sid
     if (-not $profilePath -or -not (Test-Path -LiteralPath (Join-Path $profilePath 'NTUSER.DAT'))) {
-        $created = [StationKioskNative.Profile]::Create($sid, $script:State.KioskUser)
-        Write-Log "Created user profile: $created"
+        try {
+            $created = [StationKioskNative.Profile]::Create($sid, $script:State.KioskUser)
+            Write-Log "Created user profile: $created"
+        } catch {
+            # CreateProfile is refused on some builds. Sign the user in once instead: Windows
+            # then creates the profile itself, as at a first logon.
+            Write-Log "CreateProfile failed ($($_.Exception.InnerException.Message)); creating the profile by signing the user in once." 'WARN'
+            if (-not $script:Password) { throw 'No kiosk password in this run to sign the user in with; run the installer again from the start.' }
+            [StationKioskNative.Profile]::CreateByLogon($script:State.KioskUser, $script:Password)
+            Write-Log 'Created user profile by a first sign-in.'
+        }
         $profilePath = Get-ProfilePath $sid
+        # The registry hive is released a moment after the profile is unloaded.
+        for ($i = 0; $i -lt 10 -and $profilePath -and -not (Test-Path -LiteralPath (Join-Path $profilePath 'NTUSER.DAT')); $i++) { Start-Sleep -Milliseconds 500 }
     }
     if (-not $profilePath) { throw "No profile path for $sid." }
     $r = Invoke-Native 'reg.exe' ('load "HKU\StationKioskHive" "{0}"' -f (Join-Path $profilePath 'NTUSER.DAT'))
@@ -854,7 +908,8 @@ Invoke-Step 'Automatic logon (LSA secret, no plaintext DefaultPassword)' {
     Set-Reg HKLM $wl 'DefaultDomainName' $env:COMPUTERNAME 'String' 'Autologon'
     Remove-Reg HKLM $wl 'DefaultPassword' 'Autologon' -NoRecordOldValue
     Remove-Reg HKLM $wl 'AutoLogonCount' 'Autologon'
-    $script:Password = $null
+    # The password is kept in memory for the next step (it may have to sign the user in once
+    # to create the profile) and dropped right after it.
 }
 
 # ---- 4. kiosk user's own settings (custom shell, Ctrl+Alt+Del options, notifications)
@@ -897,6 +952,7 @@ Invoke-Step 'Kiosk user settings (custom shell instead of Explorer, no Task Mana
     Set-Reg DEFAULT 'Control Panel\Accessibility\Keyboard Response' 'Flags' '122' 'String' 'Machine'
     Set-Reg DEFAULT 'Control Panel\Accessibility\ToggleKeys' 'Flags' '58' 'String' 'Machine'
 }
+$script:Password = $null
 
 # ---- 5. browser policies (both browsers; names verified against Microsoft Learn and the Chromium policy definitions)
 Invoke-Step 'Browser policies (Edge and Chrome, machine level)' {
