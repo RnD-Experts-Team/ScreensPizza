@@ -37,14 +37,31 @@ class UsageDataset extends ReportDataset
         'camera' => 'Camera',
         'mic' => 'Microphone',
         'talk_all' => 'Talk to all',
+        'tab' => 'Browser tab',
+        'device' => 'Camera device',
+        'liveness' => 'Face movement',
+        'st_online' => 'Station: manager connected',
+        'st_display' => 'Station: page on screen',
+        'st_audio' => 'Station: speaker',
+        'st_camera' => 'Station: camera',
+        'st_mic' => 'Station: microphone',
     ];
 
     private const STATE_LABELS = [
         'visible' => 'Face visible',
         'no_face' => 'No face',
         'covered' => 'Camera covered',
+        'unverified' => 'Face not checked',
         'open' => 'Open',
         'dead' => 'Dead',
+        'hidden' => 'Hidden (browser tab, or station page)',
+        'virtual' => 'Virtual camera',
+        'static' => 'Face not moving',
+        'shown' => 'Station page shown',
+        'heard' => 'Station speaker heard',
+        'silent' => 'Station speaker silent',
+        'ok' => 'Station camera fine',
+        'missing' => 'Unplugged',
     ];
 
     private const STATION_TYPE_LABELS = [
@@ -69,8 +86,8 @@ class UsageDataset extends ReportDataset
             new Column('date', 'Date', 'date', $this->dateColumn(), groupable: true),
             new Column('station', 'Station', 'string', 'stations.name', groupable: true),
             new Column('station_type', 'Station type', 'enum', 'stations.type', options: $this->options(self::STATION_TYPE_LABELS), groupable: true),
-            new Column('kind', 'Kind', 'enum', 'screen_usage_segments.kind', options: $this->options(self::KIND_LABELS, ScreenUsageSegment::KINDS), groupable: true),
-            new Column('state', 'State', 'enum', 'screen_usage_segments.state', options: $this->options(self::STATE_LABELS, ScreenUsageSegment::STATES), groupable: true),
+            new Column('kind', 'Kind', 'enum', 'screen_usage_segments.kind', options: $this->options(self::KIND_LABELS), groupable: true),
+            new Column('state', 'State', 'enum', 'screen_usage_segments.state', options: $this->options(self::STATE_LABELS), groupable: true),
             new Column('manager', 'Manager', 'string', 'screen_usage_segments.user_name', groupable: true),
             new Column('seconds', 'Seconds', 'integer', $this->seconds(), filterable: false, measure: true, aggregations: ['sum']),
             new Column('segments', 'Segments', 'integer', 'screen_usage_segments.id', filterable: false, measure: true, aggregations: ['count']),

@@ -58,7 +58,10 @@ class ScreenUsageController extends Controller
             $endedAt = Carbon::parse($segment['ended_at'])->utc()->addSeconds($skew);
             $duration = $startedAt->diffInSeconds($endedAt, false);
 
-            if ($duration < 0 || $duration > 86400 || $endedAt->gt($now->copy()->addMinute())) {
+            // Nothing is back-filled: a row ending more than a week ago is not accepted (a
+            // journal left by a closed tab is pushed by the next page load, days later at most).
+            if ($duration < 0 || $duration > 86400 || $endedAt->gt($now->copy()->addMinute())
+                || $endedAt->lt($now->copy()->subDays(StationLinkController::MAX_AGE_DAYS))) {
                 continue;
             }
 
@@ -86,6 +89,15 @@ class ScreenUsageController extends Controller
         }
 
         if ($rows !== []) {
+            // A re-send extends the sender's own row only: never a station's row, never another manager's.
+            $taken = ScreenUsageSegment::whereIn('id', array_column($rows, 'id'))
+                ->where(fn ($q) => $q->where('user_id', '!=', (int) $request->attributes->get('authz_user_id'))
+                    ->orWhere('surface', ScreenUsageSegment::SURFACE_STATION))
+                ->pluck('id')->all();
+            $rows = array_values(array_filter($rows, fn (array $r) => !in_array($r['id'], $taken, true)));
+        }
+
+        if ($rows !== []) {
             ScreenUsageSegment::upsert($rows, ['id'], ['ended_at', 'talking_seconds', 'end_reason', 'updated_at']);
         }
 
@@ -110,6 +122,8 @@ class ScreenUsageController extends Controller
 
         $segments = ScreenUsageSegment::query()
             ->where('user_id', (int) $request->attributes->get('authz_user_id'))
+            // Their own usage only, not what the stations reported about them.
+            ->whereIn('surface', ScreenUsageSegment::SURFACES)
             ->where('started_at', '<', Carbon::parse($data['to'])->utc())
             ->where('ended_at', '>', Carbon::parse($data['from'])->utc())
             ->orderBy('started_at')

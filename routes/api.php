@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\StationController;
+use App\Http\Controllers\StationLinkController;
 use App\Http\Controllers\StoreController;
 use App\Http\Controllers\LivekitAdminController;
 use App\Http\Controllers\LivekitParticipantController;
@@ -46,6 +47,18 @@ Route::get('/usage/export/boots-on-the-ground', [ScreenUsageReportController::cl
 // One work day per manager: ?date=[&stores=a,b], name, email, present and talking hours in
 // total and per station. Shift-based in the stores' clock, so overnight hours count for the day the shift started.
 Route::get('/usage/export/daily', [ScreenUsageReportController::class, 'daily'])->middleware(['throttle:service-secret', 'auth.secret.key']);
+
+// A station opens from its secret link: the key (and the device it is bound to) are the
+// credentials, no bearer token. join mints the LiveKit session; witness takes what the station
+// page saw (its page on screen, its speaker audible), which the report checks managers against.
+Route::post('/station-link/join', [StationLinkController::class, 'join'])->middleware('throttle:station-link');
+Route::post('/station-link/witness', [StationLinkController::class, 'witness'])->middleware('throttle:station-witness');
+// HQ only (unscoped pizzasys rule): the state of a store's links, make/replace one, free it for a new device.
+Route::middleware(['throttle:api', 'auth.token.store'])->group(function () {
+    Route::get('/station-links', [StationLinkController::class, 'index']);
+    Route::post('/station-links/{station}', [StationLinkController::class, 'rotate'])->whereNumber('station');
+    Route::post('/station-links/{station}/reset-device', [StationLinkController::class, 'resetDevice'])->whereNumber('station');
+});
 
 Route::prefix('{storeId}')->middleware(['throttle:api', 'auth.token.store'])
     ->group(function () {
