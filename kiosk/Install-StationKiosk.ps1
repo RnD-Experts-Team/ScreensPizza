@@ -18,9 +18,14 @@
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [Parameter(Mandatory = $true)][string]$StationUrl,
+    # Required on the first install. Later runs on the same PC can leave it out: the URL saved in
+    # state.json is used, so one command line updates every station (MeshCentral group "Run commands").
+    [string]$StationUrl,
     [ValidateSet('Edge', 'Chrome')][string]$Browser = 'Edge',
-    [ValidateRange(0, 100)][int]$Volume = 80,
+    # Speaker level. The stations stand next to ovens: 100 is the default.
+    [ValidateRange(0, 100)][int]$Volume = 100,
+    # Microphone level, set every minute like the speaker. -1 (default) leaves it to Windows and the browser.
+    [ValidateRange(-1, 100)][int]$MicVolume = -1,
     [ValidatePattern('^[A-Za-z0-9_\-]{1,20}$')][string]$KioskUser = 'station',
 
     # Windows service name of the MeshAgent. "Mesh Agent" is the default of an unbranded agent.
@@ -130,7 +135,7 @@ function New-State {
     return @{
         Version = 1; InstalledAt = (Get-Date).ToString('s'); UpdatedAt = $null
         KioskUser = $null; KioskSid = $null; UserCreated = $false
-        Browser = $null; Origin = $null; StationUrl = $null; Volume = $null
+        Browser = $null; Origin = $null; StationUrl = $null; Volume = $null; MicVolume = $null
         MeshServiceName = $null; InputLocked = $false; HibernateWasEnabled = $null
         Registry = (New-Object System.Collections.ArrayList)
         KeysCreated = (New-Object System.Collections.ArrayList)
@@ -534,27 +539,37 @@ namespace StationKioskTick
         [STAThread]
         public static int Main(string[] args)
         {
-            int volume = 80;
-            if (args.Length > 0) { int.TryParse(args[0], out volume); }
+            // args[0] is "<speaker>" or "<speaker>:<microphone>"; a missing or negative microphone level is left alone.
+            int volume = 100;
+            int mic = -1;
+            if (args.Length > 0)
+            {
+                string[] parts = args[0].Split(':');
+                int.TryParse(parts[0], out volume);
+                if (parts.Length > 1 && !int.TryParse(parts[1], out mic)) { mic = -1; }
+            }
             if (volume < 0) { volume = 0; }
             if (volume > 100) { volume = 100; }
+            if (mic > 100) { mic = 100; }
             bool stay = (args.Length > 3 && string.Equals(args[3], "stay", StringComparison.OrdinalIgnoreCase));
-            Tick(volume, args);
+            Tick(volume, mic, args);
             while (stay)
             {
                 Thread.Sleep(60000);
-                Tick(volume, args);
+                Tick(volume, mic, args);
             }
             return 0;
         }
 
-        private static void Tick(int volume, string[] args)
+        private static void Tick(int volume, int mic, string[] args)
         {
             float level = volume / 100f;
 
             EndpointInfo render = Audio.Apply(0, 0, level, true);
             EndpointInfo comms = Audio.Apply(0, 2, level, true);
-            EndpointInfo capture = Audio.Apply(1, 0, -1f, true);
+            float micLevel = mic < 0 ? -1f : mic / 100f;
+            EndpointInfo capture = Audio.Apply(1, 0, micLevel, true);
+            EndpointInfo captureComms = Audio.Apply(1, 2, micLevel, true);
 
             bool watchdogRunning = true;
             string watchdogNote = "";
@@ -586,7 +601,8 @@ namespace StationKioskTick
                 try
                 {
                     string json = "{\"time\":\"" + DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + "\",\"target\":" + volume.ToString(CultureInfo.InvariantCulture)
-                        + "," + Json("render", render) + "," + Json("communications", comms) + "," + Json("capture", capture)
+                        + ",\"micTarget\":" + mic.ToString(CultureInfo.InvariantCulture)
+                        + "," + Json("render", render) + "," + Json("communications", comms) + "," + Json("capture", capture) + "," + Json("captureCommunications", captureComms)
                         + ",\"watchdogRunning\":" + (watchdogRunning ? "true" : "false") + ",\"watchdogNote\":\"" + Esc(watchdogNote) + "\"}";
                     File.WriteAllText(args[1], json, new UTF8Encoding(false));
                 }
@@ -616,9 +632,101 @@ function Write-WatchdogLog {
     } catch { }
 }
 
+# Window geometry, in physical pixels: the process is made DPI aware before it touches any window,
+# so window and monitor rectangles are in the same units at any display scaling.
+# If this cannot compile, the watchdog still keeps the browser running, only without the guard.
+$guardOk = $true
+try {
+Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class StationKioskWin
+{
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public int dwFlags; }
+    [DllImport("user32.dll")] static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hWnd, int flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    // Process id owning the window that has the keyboard focus now (0 when no window has it).
+    public static uint ForegroundProcessId()
+    {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) { return 0; }
+        uint pid;
+        GetWindowThreadProcessId(fg, out pid);
+        return pid;
+    }
+    // Gives hWnd the focus. Windows refuses SetForegroundWindow to a background process, so the call is made
+    // with this thread's input joined to the current foreground thread, and if that is still refused, right
+    // after a synthetic Alt tap (this process then sent the last input, which Windows accepts).
+    public static bool Focus(IntPtr hWnd)
+    {
+        if (IsIconic(hWnd)) { ShowWindow(hWnd, 9 /* SW_RESTORE */); }
+        uint ignored;
+        uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out ignored);
+        uint me = GetCurrentThreadId();
+        bool attached = fgThread != 0 && fgThread != me && AttachThreadInput(me, fgThread, true);
+        try { BringWindowToTop(hWnd); SetForegroundWindow(hWnd); }
+        finally { if (attached) { AttachThreadInput(me, fgThread, false); } }
+        if (GetForegroundWindow() == hWnd) { return true; }
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        keybd_event(0x12, 0, 2 /* KEYEVENTF_KEYUP */, UIntPtr.Zero);
+        SetForegroundWindow(hWnd);
+        return GetForegroundWindow() == hWnd;
+    }
+    public static void MakeDpiAware()
+    {
+        try { if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) { return; } } catch (EntryPointNotFoundException) { }
+        SetProcessDPIAware();
+    }
+    // "" when the window exactly covers the monitor it is on, otherwise what is wrong with it.
+    public static string CoverageProblem(IntPtr hWnd)
+    {
+        if (IsIconic(hWnd)) { return "minimized"; }
+        RECT w;
+        if (!GetWindowRect(hWnd, out w)) { return ""; }
+        MONITORINFO mi = new MONITORINFO();
+        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+        if (!GetMonitorInfo(MonitorFromWindow(hWnd, 2), ref mi)) { return ""; }
+        RECT m = mi.rcMonitor;
+        if (Math.Abs(w.Left - m.Left) <= 2 && Math.Abs(w.Top - m.Top) <= 2 && Math.Abs(w.Right - m.Right) <= 2 && Math.Abs(w.Bottom - m.Bottom) <= 2) { return ""; }
+        return string.Format("window {0},{1} {2}x{3} on monitor {4},{5} {6}x{7}", w.Left, w.Top, w.Right - w.Left, w.Bottom - w.Top, m.Left, m.Top, m.Right - m.Left, m.Bottom - m.Top);
+    }
+}
+"@
+[StationKioskWin]::MakeDpiAware()
+} catch { $guardOk = $false; Write-WatchdogLog ("full-screen guard off: " + $_.Exception.Message) }
+
 $sessionId = (Get-Process -Id $PID).SessionId
 $graceUntil = [datetime]::MinValue
+$badSince = $null            # when the browser window was first seen not covering its whole monitor
+$lastRepair = [datetime]::MinValue
+$repairGap = 3               # minutes between two restarts for "not full screen"; doubles while it keeps failing
+$unfocusedSince = $null      # when the keyboard focus was first seen outside the browser
+$lastFocusTry = [datetime]::MinValue
 Write-WatchdogLog "watchdog started in session $sessionId"
+
+function Start-StationBrowser {
+    param($Cfg, $Procs, [string]$Why)
+    foreach ($p in $Procs) { try { $p.Kill() } catch { } }
+    if (@($Procs).Count -gt 0) { Start-Sleep -Milliseconds 800 }
+    Start-Process -FilePath $Cfg.BrowserPath -ArgumentList @($Cfg.BrowserArgs) | Out-Null
+    $script:graceUntil = (Get-Date).AddSeconds(20)
+    $script:badSince = $null
+    Write-WatchdogLog "browser launched ($Why)"
+}
 
 while ($true) {
     try {
@@ -626,12 +734,48 @@ while ($true) {
         $name = [System.IO.Path]::GetFileNameWithoutExtension($cfg.BrowserPath)
         $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
         $windows = @($procs | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
-        if (($windows.Count -eq 0) -and ((Get-Date) -gt $graceUntil)) {
-            foreach ($p in $procs) { try { $p.Kill() } catch { } }
-            if ($procs.Count -gt 0) { Start-Sleep -Milliseconds 500 }
-            Start-Process -FilePath $cfg.BrowserPath -ArgumentList @($cfg.BrowserArgs) | Out-Null
-            $graceUntil = (Get-Date).AddSeconds(20)
-            Write-WatchdogLog "browser launched ($name)"
+        $now = Get-Date
+        if (($windows.Count -eq 0) -and ($now -gt $graceUntil)) {
+            Start-StationBrowser $cfg $procs "$name, no window"
+        } elseif ($guardOk -and ($windows.Count -gt 0) -and ($now -gt $graceUntil)) {
+            # Full-screen guard. The page counts itself hidden when its window does not fill the
+            # monitor: after a resolution change, a monitor that woke up late, or someone pressing
+            # F11 or minimizing. Ten seconds of that and the browser is started again, full screen
+            # on the monitor as it is now (what "leave F11, maximize, F11 again" does by hand).
+            $visible = @($windows | Where-Object { [StationKioskWin]::IsWindowVisible($_.MainWindowHandle) })
+            $problem = 'no visible window'
+            foreach ($w in $visible) { $problem = [StationKioskWin]::CoverageProblem($w.MainWindowHandle); if (-not $problem) { break } }
+            # Focus guard. The page also counts itself hidden ("Screen covered") when it does not have the
+            # keyboard focus. A browser started from this background script is often not given the focus
+            # by Windows, and nothing on the station can click it. Four seconds of that and the focus is
+            # handed back to the browser (what a click on the page through remote desktop does by hand).
+            $fgPid = [StationKioskWin]::ForegroundProcessId()
+            $ids = @($procs | ForEach-Object { [uint32]$_.Id })
+            if ($ids -contains $fgPid) {
+                if ($null -ne $unfocusedSince) { Write-WatchdogLog 'browser has the focus again' }
+                $unfocusedSince = $null
+            } elseif ($null -eq $unfocusedSince) {
+                $unfocusedSince = $now
+            } elseif ((($now - $unfocusedSince).TotalSeconds -ge 4) -and (($now - $lastFocusTry).TotalSeconds -ge 10) -and ($visible.Count -gt 0)) {
+                $lastFocusTry = $now
+                $fgName = 'none'
+                if ($fgPid -ne 0) { try { $fgName = (Get-Process -Id $fgPid -ErrorAction Stop).ProcessName } catch { $fgName = "pid $fgPid" } }
+                $ok = [StationKioskWin]::Focus($visible[0].MainWindowHandle)
+                Write-WatchdogLog ("browser did not have the focus (it was on: {0}); focus given back: {1}" -f $fgName, $ok)
+            }
+
+            if (-not $problem) {
+                if ($null -ne $badSince) { Write-WatchdogLog 'full screen again' }
+                $badSince = $null; $repairGap = 3
+            }
+            elseif ($null -eq $badSince) { $badSince = $now; Write-WatchdogLog "not full screen: $problem" }
+            elseif ((($now - $badSince).TotalSeconds -ge 10) -and (($now - $lastRepair).TotalMinutes -ge $repairGap)) {
+                # A restart that did not help (a monitor switched off, a cable loose) is not repeated
+                # every few minutes: 3, 6, 12, 24, then every 30 minutes until the window is right.
+                if ($lastRepair -ne [datetime]::MinValue -and ($now - $lastRepair).TotalMinutes -lt ($repairGap + 2)) { $repairGap = [math]::Min(30, $repairGap * 2) }
+                $lastRepair = $now
+                Start-StationBrowser $cfg $procs "$name, was not full screen: $problem"
+            }
         }
     } catch { Write-WatchdogLog ("error: " + $_.Exception.Message) }
     Start-Sleep -Seconds 2
@@ -782,7 +926,7 @@ if (-not $script:DryRun) {
     if (-not (Test-Path -LiteralPath $script:Dir)) { [void](New-Item -ItemType Directory -Path $script:Dir -Force) }
     if (-not (Test-Path -LiteralPath $script:StatusDir)) { [void](New-Item -ItemType Directory -Path $script:StatusDir -Force) }
 }
-Write-Log ("=== Install-StationKiosk start (user={0}, browser={1}, volume={2}, whatif={3})" -f $KioskUser, $Browser, $Volume, $script:DryRun)
+Write-Log ("=== Install-StationKiosk start (user={0}, browser={1}, volume={2}, mic={3}, whatif={4})" -f $KioskUser, $Browser, $Volume, $MicVolume, $script:DryRun)
 
 # ---- preconditions (nothing is changed before these pass)
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -791,6 +935,17 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Write-Log 'Run this in 64-bit PowerShell (not the x86 one).' 'ERROR'; exit 2 }
 if ($KioskUser -ieq $env:USERNAME) { Write-Log 'The kiosk user must not be the account running this script.' 'ERROR'; exit 2 }
 
+$savedState = $null
+if (Test-Path -LiteralPath $script:StateFile) { try { $savedState = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json } catch { } }
+if (-not $StationUrl -and $savedState -and $savedState.PSObject.Properties['StationUrl'] -and $savedState.StationUrl) {
+    $StationUrl = [string]$savedState.StationUrl
+    Write-Log 'No -StationUrl given: using the station URL saved by the previous install.'
+}
+if (-not $PSBoundParameters.ContainsKey('KioskUser') -and $savedState -and $savedState.PSObject.Properties['KioskUser'] -and $savedState.KioskUser) {
+    $KioskUser = [string]$savedState.KioskUser
+}
+if ($KioskUser -ieq $env:USERNAME) { Write-Log 'The kiosk user must not be the account running this script.' 'ERROR'; exit 2 }
+if (-not $StationUrl) { Write-Log '-StationUrl is required on the first install of this PC (no previous install found).' 'ERROR'; exit 2 }
 $uri = $null
 if (-not [Uri]::TryCreate($StationUrl, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $StationUrl -match '[\s"''`]') {
     Write-Log 'StationUrl must be an absolute https:// URL without spaces or quotes (camera and microphone need a secure origin).' 'ERROR'; exit 2
@@ -826,6 +981,7 @@ $script:State.Browser = $Browser
 $script:State.Origin = $origin
 $script:State.StationUrl = $StationUrl
 $script:State.Volume = $Volume
+$script:State.MicVolume = $MicVolume
 $script:State.MeshServiceName = $meshName
 
 if ($Browser -eq 'Edge') {
@@ -834,7 +990,9 @@ if ($Browser -eq 'Edge') {
     # bound to that secret, refuses this very PC ("registered to another device"). A full-screen
     # app window on the kiosk user's normal, persistent profile instead. Nothing can exit it:
     # there is no local input. Chromium switches (--app, --start-fullscreen); test on the pilot.
-    $browserArgs = @("--app=$StationUrl", '--start-fullscreen', '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble')
+    # --start-maximized: the window under full screen is maximized too, so leaving full screen
+    # never uncovers a small window from an old saved size.
+    $browserArgs = @("--app=$StationUrl", '--start-maximized', '--start-fullscreen', '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble')
 } else {
     # Switch names taken from chrome/common/chrome_switches.h in the Chromium source.
     $browserArgs = @('--kiosk', '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble', $StationUrl)
@@ -846,7 +1004,7 @@ Invoke-Step 'Kit files (watchdog, volume helper, config)' {
     $utf8 = New-Object System.Text.UTF8Encoding($true)
     [System.IO.File]::WriteAllText($script:WatchdogFile, $WatchdogSource, $utf8)
     [System.IO.File]::WriteAllText($script:GuardFile, $GuardSource, $utf8)
-    $cfg = [ordered]@{ StationUrl = $StationUrl; BrowserPath = $browserPath; BrowserArgs = $browserArgs; Volume = $Volume }
+    $cfg = [ordered]@{ StationUrl = $StationUrl; BrowserPath = $browserPath; BrowserArgs = $browserArgs; Volume = $Volume; MicVolume = $MicVolume }
     [System.IO.File]::WriteAllText($script:ConfigFile, ($cfg | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
 
     $tmp = Join-Path $script:Dir ('tick-{0}.exe' -f ([Guid]::NewGuid().ToString('N')))
@@ -913,8 +1071,9 @@ Invoke-Step 'Automatic logon (LSA secret, no plaintext DefaultPassword)' {
 }
 
 # ---- 4. kiosk user's own settings (custom shell, Ctrl+Alt+Del options, notifications)
-$shellCommand = '{0} {1} {2} {3} stay' -f $script:TickExe, $Volume, $script:VolumeStatus, $script:WatchdogFile
-if ($script:TickExe -match '\s') { $shellCommand = '"{0}" {1} "{2}" "{3}" stay' -f $script:TickExe, $Volume, $script:VolumeStatus, $script:WatchdogFile }
+$levels = '{0}:{1}' -f $Volume, $MicVolume
+$shellCommand = '{0} {1} {2} {3} stay' -f $script:TickExe, $levels, $script:VolumeStatus, $script:WatchdogFile
+if ($script:TickExe -match '\s') { $shellCommand = '"{0}" {1} "{2}" "{3}" stay' -f $script:TickExe, $levels, $script:VolumeStatus, $script:WatchdogFile }
 if (-not $script:DryRun -and -not (Test-Path -LiteralPath $script:TickExe)) {
     # Helper did not compile (already logged as an error): start the watchdog directly so the page still comes up.
     $shellCommand = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $script:WatchdogFile
@@ -935,6 +1094,9 @@ Invoke-Step 'Kiosk user settings (custom shell instead of Explorer, no Task Mana
         Set-Reg KIOSK 'Software\Policies\Microsoft\Windows\Control Panel\Desktop' 'ScreenSaveActive' '0' 'String' 'Kiosk'
         Set-Reg KIOSK 'Control Panel\Desktop' 'ScreenSaveActive' '0' 'String' 'Kiosk'
         Set-Reg KIOSK 'Software\Policies\Microsoft\Windows\Explorer' 'DisableNotificationCenter' 1 'DWord' 'Kiosk'
+        # Sound control panel, Communications tab: "Do nothing". The Windows default turns every other sound
+        # down by 80 % while a call has the microphone open, and the browser's call audio is one of them.
+        Set-Reg KIOSK 'Software\Microsoft\Multimedia\Audio' 'UserDuckingPreference' 3 'DWord' 'Kiosk'
         Set-Reg KIOSK 'Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications' 'NoToastApplicationNotification' 1 'DWord' 'Kiosk'
         $cc = 'Software\Policies\Microsoft\Windows\CloudContent'
         Set-Reg KIOSK $cc 'DisableWindowsSpotlightFeatures' 1 'DWord' 'Kiosk'
@@ -1034,7 +1196,7 @@ Invoke-Step 'Scheduled tasks (volume every minute in the kiosk session, MeshAgen
     $account = "$env:COMPUTERNAME\$KioskUser"
     $everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 1)
     $atLogon = New-ScheduledTaskTrigger -AtLogOn -User $account
-    $action = New-ScheduledTaskAction -Execute $script:TickExe -Argument ('{0} "{1}" "{2}"' -f $Volume, $script:VolumeStatus, $script:WatchdogFile)
+    $action = New-ScheduledTaskAction -Execute $script:TickExe -Argument ('{0} "{1}" "{2}"' -f $levels, $script:VolumeStatus, $script:WatchdogFile)
     $prin = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
     $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
     $task = New-ScheduledTask -Action $action -Trigger @($atLogon, $everyMinute) -Principal $prin -Settings $set -Description 'StationKiosk: set volume, unmute, keep the watchdog alive'
@@ -1126,7 +1288,7 @@ foreach ($s in $script:Summary) { Write-Host $s }
 Write-Host ("Kiosk user     : {0}" -f $KioskUser)
 Write-Host ("Browser        : {0}" -f $browserPath)
 Write-Host ("Station URL    : {0}" -f $maskedUrl)
-Write-Host ("Volume         : {0}" -f $Volume)
+Write-Host ("Volume         : {0}   microphone: {1}" -f $Volume, $(if ($MicVolume -lt 0) { 'left alone' } else { $MicVolume }))
 Write-Host ("MeshAgent      : {0}" -f $(if ($meshOk) { "running ('$meshName')" } else { 'NOT RUNNING' }))
 Write-Host ("Restore record : {0}" -f $script:StateFile)
 Write-Host ("Log            : {0}" -f $script:LogFile)

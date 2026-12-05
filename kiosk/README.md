@@ -23,7 +23,8 @@ On the station everything lives in `C:\ProgramData\StationKiosk\`:
 
 ## What the installer does
 
-Parameters: `-StationUrl` (required, https), `-Browser Edge|Chrome` (default Edge), `-Volume` (default 80),
+Parameters: `-StationUrl` (https; required on the first install, optional on later runs: the saved URL is reused),
+`-Browser Edge|Chrome` (default Edge), `-Volume` (speaker, default 100), `-MicVolume` (microphone, default: left alone),
 `-KioskUser` (default `station`), `-MeshServiceName` (default `Mesh Agent`), `-ActiveHoursStart` / `-ActiveHoursEnd`
 (default 6 and 0), `-LockInput`, `-KeepBluetooth`, `-AllowRemovableStorage`, `-Reboot`, `-WhatIf`.
 
@@ -33,7 +34,7 @@ Parameters: `-StationUrl` (required, https), `-Browser Edge|Chrome` (default Edg
 3. **Automatic logon.** The password is stored as the LSA secret `DefaultPassword` with `LsaStorePrivateData`.
    This is the method Microsoft documents and Sysinternals Autologon uses. No plaintext `DefaultPassword` in the registry.
 4. **Shell.** The kiosk user gets a custom shell instead of Explorer. No desktop, taskbar or Start menu exists in that session.
-5. **Browser.** A watchdog starts the browser in kiosk mode on the station URL and restarts it within about 2 seconds if its window is gone.
+5. **Browser.** A watchdog starts the browser in kiosk mode on the station URL and restarts it within about 2 seconds if its window is gone. It also restarts the browser when its window does not fill the monitor for 10 seconds, and gives the keyboard focus back to it within about 4 seconds.
 6. **Browser policies** for Edge and Chrome (both are written, machine level).
 7. **Machine policies.** Power button, sleep button and lid do nothing. No sleep, no display off, no hibernate, no screen saver,
    no lock screen, no fast user switching, no toasts, no first-logon privacy screen, Windows Update active hours.
@@ -54,6 +55,12 @@ Parameters: `-StationUrl` (required, https), `-Browser Edge|Chrome` (default Edg
 The shell is `StationKioskTick.exe ... stay`. It is a windowless program, so no console window ever shows on the screen.
 It sets the volume, starts `Watchdog.ps1` hidden, and repeats every 60 seconds. The watchdog checks every 2 seconds
 that a browser window exists in the session. If not, it kills leftover browser processes and starts the browser again.
+Two guards run in the same loop, because the station page reports "Screen covered" in both cases:
+
+- **Full screen.** If the browser window does not exactly cover its monitor for 10 seconds (minimized, out of full screen, an old window size, a resolution change), the browser is started again. A restart that does not help is repeated after 3, 6, 12, 24, then every 30 minutes.
+- **Focus.** A browser started from a background script is often not given the keyboard focus. After 4 seconds without it, the watchdog hands the focus to the browser window.
+
+Every event is written to `status\watchdog.log`; the test script summarises the last 24 hours.
 After a reboot the automatic logon brings everything back. Sleep is disabled, so there is no resume case.
 
 ### Browser flags
@@ -134,6 +141,8 @@ mouse device exists. Remote clicks still work.
 
 `StationKioskTick.exe` uses the Core Audio COM interfaces (`IMMDeviceEnumerator`, `IAudioEndpointVolume`).
 It sets the default playback device (console and communications roles) to `-Volume`, unmutes it, and unmutes the default microphone.
+With `-MicVolume` it also holds the microphone at that level.
+The kiosk user's `UserDuckingPreference` is set to 3 ("Do nothing"): by default Windows lowers every other sound by 80 % while a call has the microphone open, which made the manager's voice quiet in the store.
 It runs at logon, every 60 seconds as the shell, and every minute from the `\StationKiosk\Volume` task.
 It writes `status\volume.json`, which the test script reads.
 
@@ -184,7 +193,17 @@ Use the device's **Terminal** tab in MeshCentral (admin shell), or `meshctrl she
 6. Optional, later: to also kill local input, have someone on site, run the install again with `-LockInput -Reboot`, and confirm at once that MeshCentral remote keyboard and mouse still work. Until then a keyboard on site can still close or cover the page (Alt+F4, a new browser window); the watchdog reopens the browser within seconds and the station page reports itself hidden, so it shows in the report, but it is not prevented.
 7. After the reboot run the test again. Everything should PASS. Then go through "Pilot checklist" below.
 
-### All PCs
+### Updating PCs that already have the kit
+
+No new links and no per-PC command. Upload the new `Install-StationKiosk.ps1` and `Test-StationKiosk.ps1` to `C:\StationKit` with a MeshCentral Group Action, then run this on the whole group:
+
+```
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -Reboot
+```
+
+The station URL, the kiosk user and the device binding are kept. A PC that never had the kit refuses the command and changes nothing.
+
+### All PCs (first install)
 
 Each station has its own URL, so the install command differs per PC. Use `meshctrl` with a list. `meshctrl.js` ships with the server
 (`node_modules/meshcentral/meshctrl.js`). Device IDs come from `ListDevices`.
@@ -348,7 +367,7 @@ Look for sessions by accounts that are not HQ, before and after the cleanup. The
 
 Stated plainly so nobody takes these as facts:
 
-1. **Nothing was executed.** The three scripts pass the PowerShell parser. Cmdlet parameter names were checked on a Windows 11 Pro machine. The inline C# (LSA, profile creation, Core Audio, the tick program) was never compiled.
+1. **Not run end to end on a station.** The three scripts and the embedded watchdog pass the PowerShell parser, and the inline C# (LSA, profile creation, Core Audio, the tick program, the window guard) compiles on Windows 11 Pro. The full-screen and focus guards and the ducking setting have not been observed on a kiosk session yet.
 2. `i8042prt` `Start` = 4 to disable PS/2 input is common practice. No Microsoft page documents it. The emergency unlock sets it back to 3, also an assumption.
 3. Accessibility registry values (`StickyKeys\Flags` = 506, `Keyboard Response\Flags` = 122, `ToggleKeys\Flags` = 58) are the values Windows writes when the shortcuts are switched off. Not documented by Microsoft.
 4. `ScoobeSystemSettingEnabled` = 0 (no "finish setting up your device") is the value the Settings app writes. Not a documented policy.
