@@ -33,7 +33,8 @@ class ScreenUsageReport
 
     /** The durations and counts of a dailyRows() row, as stored in screen_usage_daily. */
     public const METRICS = ['on_screen', 'present', 'away', 'no_face', 'covered', 'camera_off', 'mic_open',
-        'talking', 'silent', 'dead_mic', 'talk_all', 'pip', 'visits', 'kicks', 'present_blocked', 'talking_unheard'];
+        'talking', 'silent', 'dead_mic', 'talk_all', 'pip', 'visits', 'kicks', 'present_blocked', 'talking_unheard',
+        'present_unconfirmed', 'talking_unconfirmed'];
 
     /** Work days are counted in the stores' clock. */
     public const WORK_DAY_TIMEZONE = 'America/New_York';
@@ -183,24 +184,49 @@ class ScreenUsageReport
     }
 
     /**
-     * The shares (0..1) of [a, b) during which a station's speaker was heard and was silent,
-     * out of its `heard` / `silent` intervals. Where both are claimed, silent wins.
+     * How the talking of one mic span [a, b) said to one station splits up, as shares of the span:
+     * heard (the station's speaker was proven audible), unheard (it was proven silent) and
+     * unconfirmed (from verifyFrom() on: the station did not report this manager connected).
+     * What is left is counted as talking without proof either way.
      *
-     * @param  array<string, list<array{0:int,1:int}>>  $audio
-     * @return array{0: float, 1: float}  [heard, unheard]
+     * @param  array<string, list<array{0:int,1:int}>>  $audio  state => intervals (st_audio)
+     * @param  list<array{0:int,1:int}>  $online  the station's st_online intervals for this manager
+     * @return array{0: float, 1: float, 2: float}
      */
-    private function heardShare(int $a, int $b, array $audio): array
+    private function talkSplit(int $a, int $b, array $audio, array $online): array
     {
-        if ($b <= $a || $audio === []) {
-            return [0.0, 0.0];
+        if ($b <= $a) {
+            return [0.0, 0.0, 0.0];
         }
-        $silent = $this->intersect([[$a, $b]], $this->merge($audio['silent'] ?? []));
-        $heard = $this->subtract($this->intersect([[$a, $b]], $this->merge($audio['heard'] ?? [])), $silent);
+        $span = [[$a, $b]];
+        $unconfirmed = $this->subtract($this->intersect($span, $this->verifiedPart()), $this->merge($online));
+        $silent = $this->subtract($this->intersect($span, $this->merge($audio['silent'] ?? [])), $unconfirmed);
+        $heard = $this->subtract($this->subtract($this->intersect($span, $this->merge($audio['heard'] ?? [])), $silent), $unconfirmed);
+        $len = $b - $a;
 
-        return [$this->total($heard) / ($b - $a), $this->total($silent) / ($b - $a)];
+        return [$this->total($heard) / $len, $this->total($silent) / $len, $this->total($unconfirmed) / $len];
     }
 
-    /** a ∩ b, both merged. */
+    /**
+     * From this moment on a manager's time counts only where a station confirmed it (two-way
+     * verification): config livekit.verify_from (UTC). Earlier days keep the rules they were
+     * counted with, so history is not rewritten. null: never.
+     */
+    public static function verifyFrom(): ?int
+    {
+        $from = config('livekit.verify_from');
+
+        return $from ? Carbon::parse($from, 'UTC')->getTimestamp() : null;
+    }
+
+    /** @return list<array{0:int,1:int}> the time verification applies to */
+    private function verifiedPart(): array
+    {
+        $from = self::verifyFrom();
+
+        return $from === null ? [] : [[$from, PHP_INT_MAX]];
+    }
+
     private function intersect(array $a, array $b): array
     {
         return $b === [] ? [] : $this->subtract($a, $this->subtract($a, $b));
@@ -298,7 +324,7 @@ class ScreenUsageReport
             if ($u === null) {
                 $u = ['name' => null, 'stores' => [], 'last_seen' => 0, 'kicks' => 0, 'talking' => 0.0, 'talk_all_talking' => 0.0,
                     'lists' => array_fill_keys(self::LISTS, []), 'by_store' => [], 'main' => [], 'station_mic' => [], 'station_cam' => [],
-                    'st_audio' => [], 'mic_spans' => []];
+                    'st_audio' => [], 'st_online' => [], 'mic_spans' => []];
             }
             $u['name'] = $s->user_name ?: $u['name'];
             $storeId = (int) $s->store_id;
@@ -361,6 +387,11 @@ class ScreenUsageReport
                             $u['st_audio'][$station][$s->state][] = $iv;
                         }
                         break;
+                    case 'st_online':
+                        if ($station !== null) {
+                            $u['st_online'][$station][] = $iv;
+                        }
+                        break;
                     case 'tab':
                         $u['lists']['tab_hidden'][] = $iv;
                         break;
@@ -385,17 +416,20 @@ class ScreenUsageReport
             $t = fn (array $ivs) => $this->total($ivs);
 
             // Talking checked against the station it was said to: heard while its speaker was
-            // really audible in the room, unheard while it was not. Unheard talk does not count.
+            // really audible in the room, unheard while it was not, unconfirmed while the station
+            // did not report this manager connected. Unheard and unconfirmed talk do not count.
             $heard = 0.0;
             $unheard = 0.0;
-            $unheardByStore = [];
+            $unconfirmedTalk = 0.0;
+            $lostByStore = [];
             foreach ($u['mic_spans'] as [$a, $b, $talk, $station, $storeId]) {
-                [$h, $un] = $this->heardShare($a, $b, $u['st_audio'][$station] ?? []);
+                [$h, $un, $uc] = $this->talkSplit($a, $b, $u['st_audio'][$station] ?? [], $u['st_online'][$station] ?? []);
                 $heard += $talk * $h;
                 $unheard += $talk * $un;
-                $unheardByStore[$storeId] = ($unheardByStore[$storeId] ?? 0) + $talk * $un;
+                $unconfirmedTalk += $talk * $uc;
+                $lostByStore[$storeId] = ($lostByStore[$storeId] ?? 0) + $talk * ($un + $uc);
             }
-            $talkNet = max(0.0, $u['talking'] - $unheard);
+            $talkNet = max(0.0, $u['talking'] - $unheard - $unconfirmedTalk);
             $perStation = fn (array $byStation) => array_map(fn (array $ivs) => $t($this->merge($ivs)), $byStation);
             $micOpen = $t($sets['mic_open']);
 
@@ -411,8 +445,8 @@ class ScreenUsageReport
             foreach ($u['by_store'] as $storeId => $s) {
                 $byStore[$storeId] = [
                     'on_screen' => $t($this->merge($s['session'] ?? [])),
-                    'present' => $t($this->subtract($this->merge($s['visible'] ?? []), $sets['present_blocked'])),
-                    'talking' => max(0, ($s['talking'] ?? 0) - ($unheardByStore[$storeId] ?? 0)),
+                    'present' => $t($this->subtract($this->subtract($this->merge($s['visible'] ?? []), $sets['present_blocked']), $sets['present_unconfirmed'])),
+                    'talking' => max(0, ($s['talking'] ?? 0) - ($lostByStore[$storeId] ?? 0)),
                     'kicks' => $s['kicks'] ?? 0,
                 ];
             }
@@ -442,6 +476,8 @@ class ScreenUsageReport
                     'present_blocked' => $t($sets['present_blocked']),
                     'talking_heard' => $heard,
                     'talking_unheard' => $unheard,
+                    'present_unconfirmed' => $t($sets['present_unconfirmed']),
+                    'talking_unconfirmed' => $unconfirmedTalk,
                     'unverified' => $t($sets['unverified']),
                     'present_tab_hidden' => $t($sets['present_tab_hidden']),
                     'virtual_cam' => $t($sets['virtual_cam']),
@@ -585,6 +621,8 @@ class ScreenUsageReport
                 'present_blocked' => $m['present_blocked'] ?? 0,
                 'talking_heard' => (int) round(min($talking, $m['talking_heard'] ?? 0)),
                 'talking_unheard' => (int) round($m['talking_unheard'] ?? 0),
+                'present_unconfirmed' => $m['present_unconfirmed'] ?? 0,
+                'talking_unconfirmed' => (int) round($m['talking_unconfirmed'] ?? 0),
                 'unverified' => $m['unverified'] ?? 0,
                 'present_tab_hidden' => $m['present_tab_hidden'] ?? 0,
                 'virtual_cam' => $m['virtual_cam'] ?? 0,
@@ -650,6 +688,8 @@ class ScreenUsageReport
                 'present_blocked' => $sum('present_blocked'),
                 'talking_heard' => $sum('talking_heard'),
                 'talking_unheard' => $sum('talking_unheard'),
+                'present_unconfirmed' => $sum('present_unconfirmed'),
+                'talking_unconfirmed' => $sum('talking_unconfirmed'),
                 'unverified' => $sum('unverified'),
                 'present_tab_hidden' => $sum('present_tab_hidden'),
                 'virtual_cam' => $sum('virtual_cam'),
@@ -728,7 +768,7 @@ class ScreenUsageReport
             }
             $g = &$groups[$s->user_id.'|'.$s->store_id];
             $g ??= ['user_id' => (int) $s->user_id, 'store_id' => (int) $s->store_id, 'name' => null,
-                'lists' => array_fill_keys(self::LISTS, []), 'tiles' => [], 'mic_spans' => [], 'kicks' => [], 'st_audio' => []];
+                'lists' => array_fill_keys(self::LISTS, []), 'tiles' => [], 'mic_spans' => [], 'kicks' => [], 'st_audio' => [], 'st_online' => []];
             $g['name'] = $s->user_name ?: $g['name'];
 
             foreach ($pieces as [$a, $b]) {
@@ -773,6 +813,11 @@ class ScreenUsageReport
                             $g['st_audio'][(int) $s->station_id][$s->state][] = $iv;
                         }
                         break;
+                    case 'st_online':
+                        if ($s->station_id !== null) {
+                            $g['st_online'][(int) $s->station_id][] = $iv;
+                        }
+                        break;
                     case 'talk_all':
                         $g['lists']['talk_all'][] = $iv;
                         break;
@@ -788,17 +833,18 @@ class ScreenUsageReport
         $rows = [];
         foreach ($groups as $g) {
             $sets = $this->derive($g['lists']);
-            // The daily rows keep build()'s original columns, plus the blocked and unheard time.
+            // The daily rows keep build()'s original columns, plus the blocked, unheard and unconfirmed time.
             unset($sets['mic_off'], $sets['unverified'], $sets['present_tab_hidden'], $sets['virtual_cam'], $sets['static_face'],
                 $sets['present_delivered']);
 
-            // Each mic span's talking, split into what the station's speaker let through and
-            // what it did not (unheard): only the first counts as talking.
+            // Each mic span's talking, split into what counts, what the station's speaker did not
+            // let through (unheard) and what no station confirmed (unconfirmed).
             $spans = array_map(function (array $span) use ($g) {
                 [$a, $b, $talk, $station] = $span;
-                [, $un] = $station === null ? [0, 0] : $this->heardShare($a, $b, $g['st_audio'][$station] ?? []);
+                [, $un, $uc] = $this->talkSplit($a, $b, $station === null ? [] : ($g['st_audio'][$station] ?? []),
+                    $station === null ? [] : ($g['st_online'][$station] ?? []));
 
-                return [$a, $b, $talk * (1 - $un), $talk * $un];
+                return [$a, $b, $talk * max(0.0, 1 - $un - $uc), $talk * $un, $talk * $uc];
             }, $g['mic_spans']);
 
             // The parts this manager's time is cut into: one per main-tile station, plus the
@@ -823,17 +869,19 @@ class ScreenUsageReport
             $days = [];
             $rawTalk = [];
             $rawUnheard = [];
+            $rawUnconfirmed = [];
             foreach (array_merge([''], array_map('strval', array_keys($tiles))) as $part) {
                 foreach ($sets as $metric => $ivs) {
                     $this->bucket($cut($part, $ivs), $zone, function (string $d, int $wd, int $h, int $sec) use (&$days, $part, $metric) {
                         $days[$d][$part][$metric] = ($days[$d][$part][$metric] ?? 0) + $sec;
                     }, $workDay['date'] ?? null);
                 }
-                foreach ($spans as [$a, $b, $talk, $unheard]) {
+                foreach ($spans as [$a, $b, $talk, $unheard, $unconfirmed]) {
                     $len = $b - $a;
-                    $this->bucket($cut($part, [[$a, $b]]), $zone, function (string $d, int $wd, int $h, int $sec) use (&$rawTalk, &$rawUnheard, $part, $talk, $unheard, $len) {
+                    $this->bucket($cut($part, [[$a, $b]]), $zone, function (string $d, int $wd, int $h, int $sec) use (&$rawTalk, &$rawUnheard, &$rawUnconfirmed, $part, $talk, $unheard, $unconfirmed, $len) {
                         $rawTalk[$d][$part] = ($rawTalk[$d][$part] ?? 0) + $talk * ($sec / $len);
                         $rawUnheard[$d][$part] = ($rawUnheard[$d][$part] ?? 0) + $unheard * ($sec / $len);
+                        $rawUnconfirmed[$d][$part] = ($rawUnconfirmed[$d][$part] ?? 0) + $unconfirmed * ($sec / $len);
                     }, $workDay['date'] ?? null);
                 }
             }
@@ -879,6 +927,8 @@ class ScreenUsageReport
                         'kicks' => $m['kicks'] ?? 0,
                         'present_blocked' => $m['present_blocked'] ?? 0,
                         'talking_unheard' => $rawUnheard[$d][$part] ?? 0,
+                        'present_unconfirmed' => $m['present_unconfirmed'] ?? 0,
+                        'talking_unconfirmed' => $rawUnconfirmed[$d][$part] ?? 0,
                     ];
                     if (array_filter(array_slice($row, 6)) !== []) {
                         $rows[] = $row;
@@ -1145,10 +1195,13 @@ class ScreenUsageReport
         // A face on camera counts as present unless the station being watched reported its page
         // was not on screen (covered by another window, minimised, monitor gone): blocked.
         // Watching two stations at once, one of them showing the manager is enough (delivered).
-        // Time no station reported on (it still runs the old page) stays present.
         $delivered = $this->intersect($face, $l['shown']);
         $blocked = $this->subtract($this->intersect($face, $l['hidden']), $delivered);
-        $present = $this->subtract($face, $blocked);
+        // Two-way verification: from verifyFrom() on, a face counts only while a station reported
+        // this manager connected with its page on screen. A face no station reported on is
+        // unconfirmed and not present. Before that moment such time stayed present.
+        $unconfirmed = $this->intersect($this->subtract($this->subtract($face, $l['shown']), $l['hidden']), $this->verifiedPart());
+        $present = $this->subtract($this->subtract($face, $blocked), $unconfirmed);
         $covered = $this->subtract($l['covered'], $face);
         // Where tiles disagree about one moment: a face, then covered, then unverified, then
         // no face (the same order as the dashboard's live totals, lib/screen-usage/live-totals.ts).
@@ -1165,6 +1218,7 @@ class ScreenUsageReport
             'unverified' => $unverified,
             'present_delivered' => $delivered,
             'present_blocked' => $blocked,
+            'present_unconfirmed' => $unconfirmed,
             'present_tab_hidden' => $this->intersect($present, $l['tab_hidden']),
             'virtual_cam' => $l['virtual'],
             'static_face' => $this->intersect($present, $l['static']),

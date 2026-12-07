@@ -41,6 +41,8 @@ class ScreenUsageReportController extends Controller
         // Taken off Present and Talking: the station reported its page was not on screen / its speaker was not audible.
         'Blocked hours' => 'present_blocked',
         'Unheard hours' => 'talking_unheard',
+        'Unconfirmed present hours' => 'present_unconfirmed',
+        'Unconfirmed talking hours' => 'talking_unconfirmed',
     ];
 
     /** The per-station export: the same columns, cut by the station in the main tile. */
@@ -68,6 +70,8 @@ class ScreenUsageReportController extends Controller
         // Taken off Present and Talking: the station reported its page was not on screen / its speaker was not audible.
         'Blocked hours' => 'present_blocked',
         'Unheard hours' => 'talking_unheard',
+        'Unconfirmed present hours' => 'present_unconfirmed',
+        'Unconfirmed talking hours' => 'talking_unconfirmed',
     ];
 
     private const NOT_HOURS = ['date', 'store', 'station_id', 'station', 'user_id', 'name', 'visits', 'kicks'];

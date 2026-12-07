@@ -231,10 +231,72 @@ class StationLinkTest extends TestCase
         $this->assertSame('st_online', $kept->kind);
         $this->assertSame(300, (int) $kept->started_at->diffInSeconds($kept->ended_at));
 
-        // Their own usage shows their rows, not the station's.
+        // Their live view gets what the station reported about them, read-only and marked as the station's.
         $mine = $this->getJson('/api/usage/mine?'.http_build_query(['from' => now()->subDay()->toIso8601String(), 'to' => now()->toIso8601String()]), $this->headers())
             ->assertOk()->json('segments');
-        $this->assertSame([], $mine);
+        $this->assertCount(1, $mine);
+        $this->assertSame('station', $mine[0]['surface']);
+        $this->assertSame('st_online', $mine[0]['kind']);
+        $this->assertSame($this->station->id, $mine[0]['station_id']);
+    }
+
+    public function test_from_verify_from_on_only_time_a_station_confirmed_counts(): void
+    {
+        config(['livekit.verify_from' => '2026-11-30 15:30:00']);
+        // The manager: on screen with a face and talking for the whole hour (1200 s said).
+        $t0 = Carbon::parse('2026-11-30 15:00:00', 'UTC');
+        $row = fn (string $kind, ?string $state, int $fromMin, int $toMin, int $talking = 0, string $surface = 'page') => ScreenUsageSegment::create([
+            'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 42, 'user_name' => 'Maria Manager',
+            'kind' => $kind, 'state' => $state, 'surface' => $surface, 'talking_seconds' => $talking,
+            'started_at' => $t0->copy()->addMinutes($fromMin), 'ended_at' => $t0->copy()->addMinutes($toMin),
+        ]);
+        $row('session', null, 0, 60);
+        $row('main', null, 0, 60);
+        $row('camera', 'visible', 0, 60);
+        $row('mic', 'open', 0, 60, 1200);
+        // The station saw her only from minute 40 to 50, page on screen, speaker not proven either way.
+        $row('st_online', null, 40, 50, 0, 'station');
+        $row('st_display', 'shown', 40, 50, 0, 'station');
+
+        $query = http_build_query(['stores' => ['1001'], 'from' => '2026-11-30T00:00:00Z', 'to' => '2026-12-01T12:00:00Z', 'tz' => 'UTC']);
+        $user = $this->getJson('/api/usage/report?'.$query, $this->headers())->assertOk()->json('users.0');
+
+        // Before 15:30 the old rule: 30 min present without a station. After it only 40-50 counts.
+        $this->assertSame(40 * 60, $user['present']);
+        $this->assertSame(20 * 60, $user['present_unconfirmed']);
+        $this->assertSame(0, $user['present_blocked']);
+        // Talking: 1200 s over 60 min, 20 s a minute; minutes 30-40 and 50-60 are unconfirmed.
+        $this->assertSame(800, $user['talking']);
+        $this->assertSame(400, $user['talking_unconfirmed']);
+
+        // The stored daily aggregate and Boots on the Ground count it the same way.
+        $this->artisan('usage:aggregate-daily', ['--start' => '2026-11-30', '--end' => '2026-11-30'])->assertSuccessful();
+        $daily = \Illuminate\Support\Facades\DB::table('screen_usage_daily')->where('user_id', 42)->get();
+        $this->assertSame(40 * 60, (int) $daily->sum('present'));
+        $this->assertSame(20 * 60, (int) $daily->sum('present_unconfirmed'));
+        $this->assertSame(800, (int) $daily->sum('talking'));
+        $this->assertSame(400, (int) $daily->sum('talking_unconfirmed'));
+        $boots = $this->getJson('/api/usage/boots-on-the-ground?'.$query, $this->headers())->assertOk()->json();
+        $this->assertSame(40 * 60, (int) round($boots['totals']['present']));
+        $this->assertSame(800, (int) round($boots['totals']['talking']));
+    }
+
+    public function test_without_verify_from_nothing_is_taken_off_for_a_missing_station(): void
+    {
+        config(['livekit.verify_from' => null]);
+        $t0 = Carbon::parse('2026-11-30 15:00:00', 'UTC');
+        foreach ([['session', null, 0], ['main', null, 0], ['camera', 'visible', 0], ['mic', 'open', 600]] as [$kind, $state, $talking]) {
+            ScreenUsageSegment::create([
+                'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 42, 'user_name' => 'Maria Manager',
+                'kind' => $kind, 'state' => $state, 'surface' => 'page', 'talking_seconds' => $talking,
+                'started_at' => $t0, 'ended_at' => $t0->copy()->addHour(),
+            ]);
+        }
+        $query = http_build_query(['stores' => ['1001'], 'from' => '2026-11-30T00:00:00Z', 'to' => '2026-12-01T12:00:00Z', 'tz' => 'UTC']);
+        $user = $this->getJson('/api/usage/report?'.$query, $this->headers())->assertOk()->json('users.0');
+        $this->assertSame(3600, $user['present']);
+        $this->assertSame(0, $user['present_unconfirmed']);
+        $this->assertSame(600, $user['talking']);
     }
 
     public function test_the_report_checks_a_manager_against_the_station(): void
