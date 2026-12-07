@@ -487,5 +487,8 @@ class StationLinkTest extends TestCase
         $daily = \Illuminate\Support\Facades\DB::table('screen_usage_daily')->where('user_id', 42)->get();
         $this->assertSame(40 * 60, (int) $daily->sum('present'));
         $this->assertSame(20 * 60, (int) $daily->sum('present_controls_off'));
+        // Boots on the Ground (DSPR v1, the business reports, lc-portal) reads the same numbers.
+        $boots = $this->getJson('/api/usage/boots-on-the-ground?'.$query, $this->headers())->assertOk()->json();
+        $this->assertSame(40 * 60, (int) round($boots['totals']['present']));
     }
 }
