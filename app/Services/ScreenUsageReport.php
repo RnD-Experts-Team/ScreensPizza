@@ -1068,7 +1068,7 @@ class ScreenUsageReport
      * the segments. For long ranges (a year and more), where reading every row would be too slow.
      *
      * @param  array<int, string>  $stores  store id => store number
-     * @return array<string, array<string, array{present:int|float, talking:int|float}>>  store number => date => sums
+     * @return array<string, array<string, array{present:int|float, talking:int|float, present_controls_off:int|float, sharing:int|float}>>  store number => date => sums
      */
     public function workDayTotals(array $stores, string $start, string $end): array
     {
@@ -1080,9 +1080,11 @@ class ScreenUsageReport
                 ->whereBetween('work_date', [$start, $end])
                 ->whereIn('store_id', array_keys($stores))
                 ->groupBy('store_id', 'work_date')
-                ->selectRaw('store_id, work_date, SUM(present) as present, SUM(talking) as talking');
+                ->selectRaw('store_id, work_date, SUM(present) as present, SUM(talking) as talking, '
+                    .'SUM(present_controls_off) as present_controls_off, SUM(sharing) as sharing');
             foreach ($query->get() as $r) {
-                $out[$stores[$r->store_id]][substr((string) $r->work_date, 0, 10)] = ['present' => (int) $r->present, 'talking' => (int) $r->talking];
+                $out[$stores[$r->store_id]][substr((string) $r->work_date, 0, 10)] = ['present' => (int) $r->present, 'talking' => (int) $r->talking,
+                    'present_controls_off' => (int) $r->present_controls_off, 'sharing' => (int) $r->sharing];
             }
         }
 
@@ -1091,6 +1093,8 @@ class ScreenUsageReport
                 $m = &$out[$row['store']][$date];
                 $m['present'] = ($m['present'] ?? 0) + $row['present'];
                 $m['talking'] = ($m['talking'] ?? 0) + $row['talking'];
+                $m['present_controls_off'] = ($m['present_controls_off'] ?? 0) + ($row['present_controls_off'] ?? 0);
+                $m['sharing'] = ($m['sharing'] ?? 0) + ($row['sharing'] ?? 0);
                 unset($m);
             }
         }

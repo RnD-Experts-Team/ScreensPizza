@@ -490,5 +490,19 @@ class StationLinkTest extends TestCase
         // Boots on the Ground (DSPR v1, the business reports, lc-portal) reads the same numbers.
         $boots = $this->getJson('/api/usage/boots-on-the-ground?'.$query, $this->headers())->assertOk()->json();
         $this->assertSame(40 * 60, (int) round($boots['totals']['present']));
+        $this->assertSame(20 * 60, $boots['totals']['controls_off']);
+        $this->assertSame(20 * 60, $boots['managers'][0]['controls_off']);
+        $this->assertSame(0, $boots['totals']['sharing']);
+
+        // The scheduled exports carry it in hours.
+        config(['services.x_secret_key' => 'excel-secret']);
+        $export = $this->withHeader('X-Secret-Key', 'excel-secret')
+            ->getJson('/api/usage/export/boots-on-the-ground?date=2026-11-30&stores=1001')->assertOk()->json('by_store.1001');
+        $this->assertEquals(0.33, $export['week']['current']['controls_off_hours']);
+        $this->assertEquals(0.33, $export['week_detail']['overall']['controls_off_hours']);
+        $this->assertEquals(0.67, $export['week']['current']['video_hours']);
+        $daily = $this->withHeader('X-Secret-Key', 'excel-secret')->getJson('/api/usage/export/daily?date=2026-11-30&stores=1001')->assertOk()->json('managers.0');
+        $this->assertEquals(0.33, $daily['controls_off_hours']);
+        $this->assertEquals(0, $daily['sharing_hours']);
     }
 }

@@ -186,8 +186,11 @@ class ScreenUsageReportController extends Controller
         $from = Carbon::parse($data['from'])->utc();
         $to = Carbon::parse($data['to'])->utc();
 
-        $metrics = ['connected' => 'on_screen', 'present' => 'present', 'talking' => 'talking'];
-        $zero = ['connected' => 0, 'present' => 0, 'talking' => 0];
+        // controls_off: present time not counted because every watched station had its camera or
+        // mic switched off from the dashboard. sharing: time sharing a screen, audio or a link.
+        $metrics = ['connected' => 'on_screen', 'present' => 'present', 'talking' => 'talking',
+            'controls_off' => 'present_controls_off', 'sharing' => 'sharing'];
+        $zero = ['connected' => 0, 'present' => 0, 'talking' => 0, 'controls_off' => 0, 'sharing' => 0];
         $totals = $zero;
         $managers = [];
         foreach ($this->workDayRows($report, $stores, $from, $to, $data['tz'] ?? 'UTC') as $row) {
@@ -195,10 +198,12 @@ class ScreenUsageReportController extends Controller
             $managers[$id] ??= ['user_id' => $id, 'name' => $row['name'], 'stores' => [], ...$zero, 'stations' => []];
             $managers[$id]['stores'][$row['store']] = true;
             foreach ($metrics as $key => $column) {
-                $totals[$key] += $row[$column];
-                $managers[$id][$key] += $row[$column];
+                // Days stored before these columns existed have none.
+                $value = $row[$column] ?? 0;
+                $totals[$key] += $value;
+                $managers[$id][$key] += $value;
                 if ($row['station_id'] !== null) {
-                    $managers[$id]['stations'][$row['station_id']][$key] = ($managers[$id]['stations'][$row['station_id']][$key] ?? 0) + $row[$column];
+                    $managers[$id]['stations'][$row['station_id']][$key] = ($managers[$id]['stations'][$row['station_id']][$key] ?? 0) + $value;
                 }
             }
         }
@@ -314,7 +319,8 @@ class ScreenUsageReportController extends Controller
         if ($tz === ScreenUsageReport::WORK_DAY_TIMEZONE) {
             foreach ($report->workDayTotals($stores, $prevYearStart->toDateString(), $day->toDateString()) as $store => $dates) {
                 foreach ($dates as $date => $m) {
-                    $daily[(string) $store][$date] = ['video' => $m['present'], 'voice' => $m['talking']];
+                    $daily[(string) $store][$date] = ['video' => $m['present'], 'voice' => $m['talking'],
+                        'controls_off' => $m['present_controls_off'] ?? 0, 'sharing' => $m['sharing'] ?? 0];
                 }
             }
             foreach ($report->workDays($stores, $weekStart->toDateString(), $day->toDateString()) as $row) {
@@ -327,6 +333,8 @@ class ScreenUsageReportController extends Controller
                 $store = (string) $row['store'];
                 $daily[$store][$row['date']]['video'] = ($daily[$store][$row['date']]['video'] ?? 0) + $row['present'];
                 $daily[$store][$row['date']]['voice'] = ($daily[$store][$row['date']]['voice'] ?? 0) + $row['talking'];
+                $daily[$store][$row['date']]['controls_off'] = ($daily[$store][$row['date']]['controls_off'] ?? 0) + ($row['present_controls_off'] ?? 0);
+                $daily[$store][$row['date']]['sharing'] = ($daily[$store][$row['date']]['sharing'] ?? 0) + ($row['sharing'] ?? 0);
                 if ($row['date'] >= $weekStart->toDateString()) {
                     $weekRows[$store][] = $row;
                 }
@@ -335,15 +343,18 @@ class ScreenUsageReportController extends Controller
 
         $hours = fn (float $seconds) => round($seconds / 3600, 2);
         $sum = function (string $store, CarbonImmutable $start, CarbonImmutable $end) use ($daily, $hours): array {
-            $video = $voice = 0;
+            $video = $voice = $controlsOff = $sharing = 0;
             foreach ($daily[$store] ?? [] as $date => $m) {
                 if ($date >= $start->toDateString() && $date <= $end->toDateString()) {
                     $video += $m['video'] ?? 0;
                     $voice += $m['voice'] ?? 0;
+                    $controlsOff += $m['controls_off'] ?? 0;
+                    $sharing += $m['sharing'] ?? 0;
                 }
             }
 
-            return ['start' => $start->toDateString(), 'end' => $end->toDateString(), 'video_hours' => $hours($video), 'voice_hours' => $hours($voice)];
+            return ['start' => $start->toDateString(), 'end' => $end->toDateString(), 'video_hours' => $hours($video), 'voice_hours' => $hours($voice),
+                'controls_off_hours' => $hours($controlsOff), 'sharing_hours' => $hours($sharing)];
         };
 
         $numbers = array_values($stores);
@@ -364,28 +375,33 @@ class ScreenUsageReportController extends Controller
             }
 
             // The week's detail: the report's station columns, every station by name, and each day.
-            $columns = array_fill_keys(array_keys(self::BOOTS_COLUMNS), ['video' => 0, 'voice' => 0]);
+            $columns = array_fill_keys(array_keys(self::BOOTS_COLUMNS), ['video' => 0, 'voice' => 0, 'controls_off' => 0, 'sharing' => 0]);
             $stations = [];
             foreach ($weekRows[$store] ?? [] as $row) {
                 $name = (string) $row['station'];
-                $stations[$name]['video'] = ($stations[$name]['video'] ?? 0) + $row['present'];
-                $stations[$name]['voice'] = ($stations[$name]['voice'] ?? 0) + $row['talking'];
+                $add = ['video' => $row['present'], 'voice' => $row['talking'],
+                    'controls_off' => $row['present_controls_off'] ?? 0, 'sharing' => $row['sharing'] ?? 0];
+                foreach ($add as $k => $v) {
+                    $stations[$name][$k] = ($stations[$name][$k] ?? 0) + $v;
+                }
                 foreach (self::BOOTS_COLUMNS as $column => $names) {
                     if (in_array($name, $names, true)) {
-                        $columns[$column]['video'] += $row['present'];
-                        $columns[$column]['voice'] += $row['talking'];
+                        foreach ($add as $k => $v) {
+                            $columns[$column][$k] += $v;
+                        }
                     }
                 }
             }
             ksort($stations);
-            $toHours = fn (array $m) => ['video_hours' => $hours($m['video'] ?? 0), 'voice_hours' => $hours($m['voice'] ?? 0)];
+            $toHours = fn (array $m) => ['video_hours' => $hours($m['video'] ?? 0), 'voice_hours' => $hours($m['voice'] ?? 0),
+                'controls_off_hours' => $hours($m['controls_off'] ?? 0), 'sharing_hours' => $hours($m['sharing'] ?? 0)];
             $weekDays = [];
             for ($d = $weekStart; $d->lte($day); $d = $d->addDay()) {
                 $weekDays[] = ['date' => $d->toDateString(), ...$toHours($daily[$store][$d->toDateString()] ?? [])];
             }
 
             $out['week_detail'] = [
-                'overall' => ['video_hours' => $out['week']['current']['video_hours'], 'voice_hours' => $out['week']['current']['voice_hours']],
+                'overall' => array_diff_key($out['week']['current'], ['start' => true, 'end' => true]),
                 'columns' => array_map($toHours, $columns),
                 'stations' => array_map($toHours, $stations),
                 'days' => $weekDays,
@@ -447,15 +463,19 @@ class ScreenUsageReportController extends Controller
             $id = $row['user_id'];
             $m = &$managers[$id];
             $m ??= ['user_id' => $id, 'name' => $users[$id]->name ?? $row['name'], 'email' => $users[$id]->email ?? null,
-                'present' => 0, 'talking' => 0, 'stations' => []];
+                'present' => 0, 'talking' => 0, 'controls_off' => 0, 'sharing' => 0, 'stations' => []];
             $m['present'] += $row['present'];
             $m['talking'] += $row['talking'];
+            $m['controls_off'] += $row['present_controls_off'] ?? 0;
+            $m['sharing'] += $row['sharing'] ?? 0;
             $m['stations'][] = [
                 'store' => (string) $row['store'],
                 'station_id' => $row['station_id'],
                 'station' => $row['station'],
                 'present_hours' => $hours($row['present']),
                 'talking_hours' => $hours($row['talking']),
+                'controls_off_hours' => $hours($row['present_controls_off'] ?? 0),
+                'sharing_hours' => $hours($row['sharing'] ?? 0),
             ];
             unset($m);
         }
@@ -464,7 +484,8 @@ class ScreenUsageReportController extends Controller
             usort($m['stations'], fn (array $a, array $b) => [$a['store'], $a['station']] <=> [$b['store'], $b['station']]);
 
             return ['user_id' => $m['user_id'], 'name' => $m['name'], 'email' => $m['email'],
-                'present_hours' => $hours($m['present']), 'talking_hours' => $hours($m['talking']), 'stations' => $m['stations']];
+                'present_hours' => $hours($m['present']), 'talking_hours' => $hours($m['talking']),
+                'controls_off_hours' => $hours($m['controls_off']), 'sharing_hours' => $hours($m['sharing']), 'stations' => $m['stations']];
         }, array_values($managers));
         usort($managers, fn (array $a, array $b) => strcasecmp($a['name'], $b['name']));
 
