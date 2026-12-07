@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Read-only health check for a StationKiosk PC. Changes nothing.
@@ -80,7 +80,10 @@ if (-not $MeshServiceName) { $MeshServiceName = [string](Get-Prop $state 'MeshSe
 $browser = [string](Get-Prop $state 'Browser' 'Edge')
 $origin = [string](Get-Prop $state 'Origin' '')
 $stationUrl = [string](Get-Prop $state 'StationUrl' '')
-$targetVolume = [int](Get-Prop $state 'Volume' 80)
+$targetVolume = [int](Get-Prop $state 'Volume' 100)
+$targetMic = Get-Prop $state 'MicVolume' -1
+if ($null -eq $targetMic) { $targetMic = -1 }
+$targetMic = [int]$targetMic
 $inputLocked = [bool](Get-Prop $state 'InputLocked' $false)
 
 # ---- MeshAgent
@@ -90,6 +93,16 @@ Check ($mesh -and $mesh.State -eq 'Running') 'MeshAgent service running' $(if ($
 if ($mesh -and $mesh.StartMode -ne 'Auto') { Report 'WARN' 'MeshAgent start mode is not Auto' $mesh.StartMode }
 $guard = Get-ScheduledTask -TaskPath '\StationKiosk\' -TaskName 'MeshGuard' -ErrorAction SilentlyContinue
 Check ($null -ne $guard) 'Scheduled task \StationKiosk\MeshGuard exists'
+$shutdownAt = [string](Get-Prop $state 'ShutdownAt' '')
+$nightly = Get-ScheduledTask -TaskPath '\StationKiosk\' -TaskName 'NightlyShutdown' -ErrorAction SilentlyContinue
+if ($shutdownAt) {
+    Check ($null -ne $nightly) "Nightly shutdown task at $shutdownAt (PC clock, $([TimeZoneInfo]::Local.Id))" 'scheduled task \StationKiosk\NightlyShutdown'
+    if ($nightly) {
+        $info = Get-ScheduledTaskInfo -InputObject $nightly -ErrorAction SilentlyContinue
+        if ($info) { Report 'INFO' 'Nightly shutdown' ("last run {0}, result {1}, next run {2}" -f $info.LastRunTime, $info.LastTaskResult, $info.NextRunTime) }
+    }
+} elseif ($nightly) { Report 'WARN' 'A nightly shutdown task exists but the install did not ask for one' }
+else { Report 'INFO' 'No nightly shutdown configured' }
 
 # ---- kiosk user and autologon
 $user = Get-LocalUser -Name $KioskUser -ErrorAction SilentlyContinue
@@ -132,6 +145,9 @@ if ($sid) {
     else {
         Check ($shell -and ([string]$shell -match 'StationKiosk')) 'Custom shell policy set for the kiosk user'
         Check ([int](Get-RegValue $HKU "$sid\Software\Microsoft\Windows\CurrentVersion\Policies\System" 'DisableTaskMgr') -eq 1) 'Task Manager disabled for the kiosk user'
+        # 3 = "Do nothing": Windows must not turn the call's sound down while the microphone is open.
+        $duck = Get-RegValue $HKU "$sid\Software\Microsoft\Multimedia\Audio" 'UserDuckingPreference'
+        Check (($null -ne $duck) -and ([int]$duck -eq 3)) 'Windows does not lower other sounds during a call (ducking off)' $(if ($null -eq $duck) { 'not set: Windows default lowers them by 80 %' } else { "value $duck" })
     }
 }
 
@@ -208,8 +224,52 @@ else {
     $capture = Get-Prop $status 'capture'
     $cErr = [string](Get-Prop $capture 'error' '')
     if ($cErr) { Report 'FAIL' 'Default recording device (microphone)' $cErr }
-    else { Check (-not [bool](Get-Prop $capture 'muted' $true)) 'Microphone is not muted' ('level {0} %' -f [int][math]::Round(100 * [double](Get-Prop $capture 'level' 0))) }
+    else {
+        $micPct = [int][math]::Round(100 * [double](Get-Prop $capture 'level' 0))
+        Check (-not [bool](Get-Prop $capture 'muted' $true)) 'Microphone is not muted' "level $micPct %"
+        if ($targetMic -ge 0) { Check ([math]::Abs($micPct - $targetMic) -le 2) 'Microphone at the target level' "$micPct % (target $targetMic %)" }
+        else { Report 'INFO' 'Microphone level is left to Windows and the browser' "$micPct % (set one with -MicVolume)" }
+    }
     Check ([bool](Get-Prop $status 'watchdogRunning' $false)) 'Watchdog seen by the volume task' ([string](Get-Prop $status 'watchdogNote' ''))
+}
+
+# ---- watchdog log: what happened to the browser window in the last 24 hours
+$wdLog = Join-Path $Dir 'status\watchdog.log'
+if (-not (Test-Path -LiteralPath $wdLog)) { Report 'WARN' 'Watchdog log' 'status\watchdog.log not found' }
+else {
+    $since = (Get-Date).AddHours(-24)
+    $recent = @(Get-Content -LiteralPath $wdLog -Tail 2000 -ErrorAction SilentlyContinue | Where-Object {
+        $stamp = [datetime]::MinValue
+        ($_.Length -ge 19) -and [datetime]::TryParse($_.Substring(0, 19), [ref]$stamp) -and ($stamp -ge $since)
+    })
+    $launches = @($recent | Where-Object { $_ -match 'browser launched' }).Count
+    $notFull = @($recent | Where-Object { $_ -match 'not full screen' }).Count
+    $noFocus = @($recent | Where-Object { $_ -match 'did not have the focus' }).Count
+    $guardOff = @($recent | Where-Object { $_ -match 'full-screen guard off' }).Count
+    $repaired = @($recent | Where-Object { $_ -match 'window repaired in place' }).Count
+    $repairFailed = @($recent | Where-Object { $_ -match 'repair in place did not help' }).Count
+    $skipNoMonitor = @($recent | Where-Object { $_ -match 'restart skipped: no monitor' }).Count
+    $skipCap = @($recent | Where-Object { $_ -match 'restart skipped: cap reached' }).Count
+    $held = @($recent | Where-Object { $_ -match 'browser relaunch held' }).Count
+    Report 'INFO' 'Watchdog, last 24 hours' "browser started $launches times, not full screen $notFull times, focus given back $noFocus times"
+    Report 'INFO' 'Watchdog repairs, last 24 hours' "repaired in place $repaired times, repair did not help $repairFailed times, restart skipped for no monitor $skipNoMonitor times, for the restart cap $skipCap times, crash relaunch held $held times"
+    # Restarts for "not full screen" as recorded by the watchdog for its caps (2 an hour, 6 a day).
+    $rsFile = Join-Path $Dir 'status\watchdog-restarts.json'
+    if (Test-Path -LiteralPath $rsFile) {
+        try {
+            $rs = Get-Content -LiteralPath $rsFile -Raw | ConvertFrom-Json
+            $rsCount = 0
+            foreach ($s in @(Get-Prop $rs 'restarts' @())) {
+                $t = [datetime]::MinValue
+                if ([datetime]::TryParseExact([string]$s, 's', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$t) -and ($t -ge $since)) { $rsCount++ }
+            }
+            Report 'INFO' 'Restarts for "not full screen", last 24 hours' ("{0}; cap 2 an hour, 6 a day; last real monitor {1}" -f $rsCount, [string](Get-Prop $rs 'lastGoodMonitor' 'unknown'))
+        } catch { Report 'WARN' 'Watchdog restart record' ('status\watchdog-restarts.json unreadable: ' + $_.Exception.Message) }
+    } else { Report 'INFO' 'Restarts for "not full screen", last 24 hours' '0; status\watchdog-restarts.json not written yet' }
+    if ($guardOff -gt 0) { Report 'FAIL' 'Full-screen and focus guard' 'could not start: see status\watchdog.log' }
+    if ($launches -gt 20) { Report 'WARN' 'The browser is restarted very often' "$launches starts in 24 hours" }
+    $last = @($recent | Select-Object -Last 5)
+    foreach ($line in $last) { Write-Host "        $line" }
 }
 
 # Friendly names of the default endpoints (ids come from the status file; names from the AudioEndpoint device list).

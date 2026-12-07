@@ -23,9 +23,10 @@ On the station everything lives in `C:\ProgramData\StationKiosk\`:
 
 ## What the installer does
 
-Parameters: `-StationUrl` (required, https), `-Browser Edge|Chrome` (default Edge), `-Volume` (default 80),
+Parameters: `-StationUrl` (https; required on the first install, optional on later runs: the saved URL is reused),
+`-Browser Edge|Chrome` (default Edge), `-Volume` (speaker, default 100), `-MicVolume` (microphone, default: left alone),
 `-KioskUser` (default `station`), `-MeshServiceName` (default `Mesh Agent`), `-ActiveHoursStart` / `-ActiveHoursEnd`
-(default 6 and 0), `-LockInput`, `-KeepBluetooth`, `-AllowRemovableStorage`, `-Reboot`, `-WhatIf`.
+(default 6 and 0), `-ShutdownAt` (default `01:30`, PC clock; `''` for none), `-LockInput`, `-KeepBluetooth`, `-AllowRemovableStorage`, `-Reboot`, `-WhatIf`.
 
 1. **Checks first.** Admin rights, 64-bit PowerShell, https URL, browser installed, MeshAgent service running.
    If MeshAgent is missing or stopped and `-LockInput` was asked for, the script stops before changing anything.
@@ -33,11 +34,11 @@ Parameters: `-StationUrl` (required, https), `-Browser Edge|Chrome` (default Edg
 3. **Automatic logon.** The password is stored as the LSA secret `DefaultPassword` with `LsaStorePrivateData`.
    This is the method Microsoft documents and Sysinternals Autologon uses. No plaintext `DefaultPassword` in the registry.
 4. **Shell.** The kiosk user gets a custom shell instead of Explorer. No desktop, taskbar or Start menu exists in that session.
-5. **Browser.** A watchdog starts the browser in kiosk mode on the station URL and restarts it within about 2 seconds if its window is gone.
+5. **Browser.** A watchdog starts the browser in kiosk mode on the station URL and restarts it within about 2 seconds if its window is gone. When its window does not fill the monitor it first puts the window back in place, and restarts the browser only if that does not help, with limits (see "Kiosk shell" below). It gives the keyboard focus back to the browser within about 4 seconds.
 6. **Browser policies** for Edge and Chrome (both are written, machine level).
 7. **Machine policies.** Power button, sleep button and lid do nothing. No sleep, no display off, no hibernate, no screen saver,
    no lock screen, no fast user switching, no toasts, no first-logon privacy screen, Windows Update active hours.
-8. **Scheduled tasks.** `\StationKiosk\Volume` runs every minute in the kiosk session. `\StationKiosk\MeshGuard` runs as SYSTEM every 5 minutes and starts the MeshAgent service if it is stopped.
+8. **Scheduled tasks.** `\StationKiosk\Volume` runs every minute in the kiosk session. `\StationKiosk\MeshGuard` runs as SYSTEM every 5 minutes and starts the MeshAgent service if it is stopped. `\StationKiosk\NightlyShutdown` shuts the PC down every day at `-ShutdownAt` (default `01:30`) in the PC's own clock, with a 60-second warning so the browser closes and leaves the call cleanly. It does not catch up: a PC that was off at that time does not shut down when it is switched on. Staff switch the PC on with the power button (a short press on a PC that is off always starts it). `-ShutdownAt ''` removes the task.
 9. **Input lock, last, and only with `-LockInput`.** By default local input is left working. With the switch: only if every earlier step worked and MeshAgent is still running. The restore record is saved to `state.json` before the first device is disabled.
 10. **Summary.** A reboot is needed afterwards (`-Reboot` does it).
 
@@ -53,7 +54,21 @@ Parameters: `-StationUrl` (required, https), `-Browser Edge|Chrome` (default Edg
 
 The shell is `StationKioskTick.exe ... stay`. It is a windowless program, so no console window ever shows on the screen.
 It sets the volume, starts `Watchdog.ps1` hidden, and repeats every 60 seconds. The watchdog checks every 2 seconds
-that a browser window exists in the session. If not, it kills leftover browser processes and starts the browser again.
+that a browser window exists in the session. If not, it kills leftover browser processes and starts the browser again
+(each launch is given 20 seconds to show its window). After more than 4 launches in 10 minutes, launches are at least
+5 minutes apart. A watchdog that starts on a PC that has been up for more than 10 minutes waits a random 0 to 60 seconds
+before its first launch, so watchdogs restarted together do not all rejoin the call at once; after a cold boot it launches at once.
+Two guards run in the same loop, because the station page reports "Screen covered" in both cases:
+
+- **Full screen.** If the browser window does not exactly cover its monitor for 10 seconds (minimized, out of full screen, an old window size, a resolution change), the watchdog first fixes it in place: it restores the window and moves it over the whole monitor, at most once every 30 seconds. The browser is restarted only if the window is still wrong 15 seconds after such a repair, and only when all of these hold:
+  - a real monitor has been there for 60 seconds. Windows reporting no monitor, or a monitor of 1024x768 or smaller when the last monitor the window covered was larger, counts as no monitor (switched off, unplugged): no restart, one log line when that starts and one when the monitor is back;
+  - the station has had fewer than 2 such restarts in the last hour and fewer than 6 today. The times are kept in `status\watchdog-restarts.json`, so a watchdog restart or a reboot does not reset the caps;
+  - the window is still wrong after a random wait of 0 to 180 seconds, so stations that went wrong together (monitors switched on at opening) do not all rejoin the call at the same moment.
+
+  A restart first asks the browser windows to close and waits up to 6 seconds, so the page can leave the call cleanly; whatever is still running after that is killed.
+- **Focus.** A browser started from a background script is often not given the keyboard focus. After 4 seconds without it, the watchdog hands the focus to the browser window.
+
+Every event is written to `status\watchdog.log`; the test script summarises the last 24 hours.
 After a reboot the automatic logon brings everything back. Sleep is disabled, so there is no resume case.
 
 ### Browser flags
@@ -134,6 +149,8 @@ mouse device exists. Remote clicks still work.
 
 `StationKioskTick.exe` uses the Core Audio COM interfaces (`IMMDeviceEnumerator`, `IAudioEndpointVolume`).
 It sets the default playback device (console and communications roles) to `-Volume`, unmutes it, and unmutes the default microphone.
+With `-MicVolume` it also holds the microphone at that level.
+The kiosk user's `UserDuckingPreference` is set to 3 ("Do nothing"): by default Windows lowers every other sound by 80 % while a call has the microphone open, which made the manager's voice quiet in the store.
 It runs at logon, every 60 seconds as the shell, and every minute from the `\StationKiosk\Volume` task.
 It writes `status\volume.json`, which the test script reads.
 
@@ -184,7 +201,17 @@ Use the device's **Terminal** tab in MeshCentral (admin shell), or `meshctrl she
 6. Optional, later: to also kill local input, have someone on site, run the install again with `-LockInput -Reboot`, and confirm at once that MeshCentral remote keyboard and mouse still work. Until then a keyboard on site can still close or cover the page (Alt+F4, a new browser window); the watchdog reopens the browser within seconds and the station page reports itself hidden, so it shows in the report, but it is not prevented.
 7. After the reboot run the test again. Everything should PASS. Then go through "Pilot checklist" below.
 
-### All PCs
+### Updating PCs that already have the kit
+
+No new links and no per-PC command. Upload the new `Install-StationKiosk.ps1` and `Test-StationKiosk.ps1` to `C:\StationKit` with a MeshCentral Group Action, then run this on the whole group:
+
+```
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -Reboot
+```
+
+The station URL, the kiosk user and the device binding are kept. A PC that never had the kit refuses the command and changes nothing.
+
+### All PCs (first install)
 
 Each station has its own URL, so the install command differs per PC. Use `meshctrl` with a list. `meshctrl.js` ships with the server
 (`node_modules/meshcentral/meshctrl.js`). Device IDs come from `ListDevices`.
@@ -348,7 +375,7 @@ Look for sessions by accounts that are not HQ, before and after the cleanup. The
 
 Stated plainly so nobody takes these as facts:
 
-1. **Nothing was executed.** The three scripts pass the PowerShell parser. Cmdlet parameter names were checked on a Windows 11 Pro machine. The inline C# (LSA, profile creation, Core Audio, the tick program) was never compiled.
+1. **Not run end to end on a station.** The three scripts and the embedded watchdog pass the PowerShell parser, and the inline C# (LSA, profile creation, Core Audio, the tick program, the window guard) compiles on Windows 11 Pro. The full-screen and focus guards and the ducking setting have not been observed on a kiosk session yet. In particular not observed: whether moving Edge's full-screen app window with `SetWindowPos` makes the page count itself visible again (or Edge moves it back); whether a switched-off monitor on the station hardware shows as no monitor or as a 1024x768 fallback (or keeps its real size, in which case it is not detected and the restart caps are the only limit); and whether `CloseMainWindow` lets the page leave the call before the 6 second wait ends.
 2. `i8042prt` `Start` = 4 to disable PS/2 input is common practice. No Microsoft page documents it. The emergency unlock sets it back to 3, also an assumption.
 3. Accessibility registry values (`StickyKeys\Flags` = 506, `Keyboard Response\Flags` = 122, `ToggleKeys\Flags` = 58) are the values Windows writes when the shortcuts are switched off. Not documented by Microsoft.
 4. `ScoobeSystemSettingEnabled` = 0 (no "finish setting up your device") is the value the Settings app writes. Not a documented policy.

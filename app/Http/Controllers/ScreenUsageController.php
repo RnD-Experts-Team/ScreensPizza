@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 use App\Models\ScreenUsageSegment;
 use App\Models\Station;
 use App\Models\Store;
+use App\Services\ScreenUsageReport;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
@@ -106,12 +107,15 @@ class ScreenUsageController extends Controller
 
     /**
      * The signed-in person's own segments over [from, to), at every store, for
-     * the live "Today" view on the Screens page. The browser adds what it has
-     * not sent yet and counts both with the report's rules. Read-only: it can
-     * show a person their numbers, never change them.
+     * the live "this shift" view on the Screens page, and what the stations
+     * reported while this person was connected to them (surface `station`), so
+     * the browser can apply the same two-way verification as the report. The
+     * browser adds what it has not sent yet and counts both with the report's
+     * rules. Read-only: it can show a person their numbers, never change them.
      *
      * `now` (server clock, ms) lets the browser line its unsent segments up
      * with the saved ones the same way the clock-skew fix in store() does.
+     * `verify_from` (ms or null) and the shift rules come from the report.
      */
     public function mine(Request $request)
     {
@@ -122,17 +126,24 @@ class ScreenUsageController extends Controller
 
         $segments = ScreenUsageSegment::query()
             ->where('user_id', (int) $request->attributes->get('authz_user_id'))
-            // Their own usage only, not what the stations reported about them.
-            ->whereIn('surface', ScreenUsageSegment::SURFACES)
             ->where('started_at', '<', Carbon::parse($data['to'])->utc())
             ->where('ended_at', '>', Carbon::parse($data['from'])->utc())
             ->orderBy('started_at')
-            ->get(['id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds']);
+            ->get(['id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds']);
+
+        $verifyFrom = ScreenUsageReport::verifyFrom();
+        // The LiveKit room of every station in the answer: the browser's own unsent segments name the room.
+        $rooms = Station::whereIn('id', $segments->pluck('station_id')->filter()->unique()->values())->pluck('room_name', 'id');
 
         return response()->json([
             'now' => now()->getTimestampMs(),
+            'verify_from' => $verifyFrom === null ? null : $verifyFrom * 1000,
+            'shift_gap_seconds' => ScreenUsageReport::SHIFT_GAP,
+            'shift_max_seconds' => ScreenUsageReport::SHIFT_MAX,
+            'rooms' => (object) $rooms->all(),
             'segments' => $segments->map(fn ($s) => [
                 'id' => $s->id,
+                'station_id' => $s->station_id,
                 'kind' => $s->kind,
                 'state' => $s->state,
                 'surface' => $s->surface,
