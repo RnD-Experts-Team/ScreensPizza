@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\ScreenControlEvent;
 use App\Models\ScreenUsageSegment;
 use App\Models\Station;
 use App\Models\Store;
@@ -401,5 +402,90 @@ class StationLinkTest extends TestCase
         ]]], $this->headers())->assertNoContent();
 
         $this->assertSame('tab', ScreenUsageSegment::sole()->kind);
+    }
+
+    public function test_station_controls_and_shares_are_logged_and_counted(): void
+    {
+        $t = now()->subHour()->startOfMinute();
+        $control = fn (string $id, string $action, ?string $value) => [
+            'id' => $id, 'room' => 'make-line-1001', 'kind' => 'control', 'state' => null, 'surface' => 'page',
+            'action' => $action, 'value' => $value,
+            'started_at' => $t->copy()->addMinutes(5)->toIso8601String(), 'ended_at' => $t->copy()->addMinutes(5)->toIso8601String(),
+        ];
+        $micOff = (string) Str::ulid();
+        $share = [
+            'id' => (string) Str::ulid(), 'room' => 'make-line-1001', 'kind' => 'share', 'state' => 'link', 'surface' => 'page',
+            'started_at' => $t->copy()->addMinutes(10)->toIso8601String(), 'ended_at' => $t->copy()->addMinutes(20)->toIso8601String(),
+        ];
+        // Shares count inside the manager's connected time (her shift), like everything else.
+        $session = array_merge($share, ['id' => (string) Str::ulid(), 'kind' => 'session', 'state' => null,
+            'started_at' => $t->toIso8601String(), 'ended_at' => $t->copy()->addMinutes(30)->toIso8601String()]);
+        $this->postJson('/api/1001/usage/segments', ['segments' => [$control($micOff, 'station_mic', 'off'), $share, $session]], $this->headers())
+            ->assertNoContent();
+        // A re-send changes nothing; an unknown action is refused.
+        $this->postJson('/api/1001/usage/segments', ['segments' => [$control($micOff, 'station_mic', 'on')]], $this->headers())
+            ->assertNoContent();
+        $this->postJson('/api/1001/usage/segments', ['segments' => [$control((string) Str::ulid(), 'reboot', null)]], $this->headers())
+            ->assertUnprocessable();
+
+        $event = ScreenControlEvent::sole();
+        $this->assertSame('station_mic', $event->action);
+        $this->assertSame('off', $event->value);
+        $this->assertSame($this->station->id, $event->station_id);
+        // Control rows are a log, never usage segments.
+        $this->assertEqualsCanonicalizing(['share', 'session'], ScreenUsageSegment::pluck('kind')->all());
+
+        $range = ['stores' => ['1001'], 'from' => $t->copy()->subHour()->toIso8601String(), 'to' => now()->toIso8601String()];
+        $timeline = $this->getJson('/api/usage/timeline?'.http_build_query($range + ['user_id' => $event->user_id]), $this->headers())
+            ->assertOk()->json();
+        $this->assertSame('station_mic', $timeline['controls'][0]['action']);
+        $this->assertSame('Make line', $timeline['controls'][0]['station']);
+
+        $user = $this->getJson('/api/usage/report?'.http_build_query($range + ['tz' => 'UTC']), $this->headers())->assertOk()->json('users.0');
+        $this->assertSame(600, $user['sharing']);
+
+        // The station reports its camera switched off by a manager, filed under the connected manager.
+        $key = $this->makeLink();
+        $this->join($key, $this->device)->assertOk();
+        $this->witness($key, $this->device, [
+            $this->seg('manager', '42', $t, $t->copy()->addMinutes(30)),
+            $this->seg('camera', 'off', $t->copy()->addMinutes(5), $t->copy()->addMinutes(15)),
+        ])->assertNoContent();
+        $this->assertSame(1, ScreenUsageSegment::where('kind', 'st_camera')->where('state', 'off')->count());
+    }
+
+    public function test_present_while_the_watched_station_had_its_camera_or_mic_switched_off_does_not_count(): void
+    {
+        config(['livekit.verify_from' => null]);
+        $t0 = Carbon::parse('2026-11-30 15:00:00', 'UTC');
+        $row = fn (string $kind, ?string $state, int $fromMin, int $toMin, string $surface = 'page') => ScreenUsageSegment::create([
+            'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 42, 'user_name' => 'Maria Manager',
+            'kind' => $kind, 'state' => $state, 'surface' => $surface, 'talking_seconds' => 0,
+            'started_at' => $t0->copy()->addMinutes($fromMin), 'ended_at' => $t0->copy()->addMinutes($toMin),
+        ]);
+        $row('session', null, 0, 60);
+        $row('main', null, 0, 60);
+        $row('camera', 'visible', 0, 60);
+        $row('st_online', null, 0, 60, 'station');
+        $row('st_display', 'shown', 0, 60, 'station');
+        // Its camera switched off for minutes 20-30 and its mic for 25-40: 20 minutes off in all.
+        $row('st_camera', 'off', 20, 30, 'station');
+        $row('st_mic', 'off', 25, 40, 'station');
+
+        $query = http_build_query(['stores' => ['1001'], 'from' => '2026-11-30T00:00:00Z', 'to' => '2026-12-01T12:00:00Z', 'tz' => 'UTC']);
+        $report = $this->getJson('/api/usage/report?'.$query, $this->headers())->assertOk()->json();
+        $this->assertSame(40 * 60, $report['users'][0]['present']);
+        $this->assertSame(20 * 60, $report['users'][0]['present_controls_off']);
+        $this->assertSame(20 * 60, $report['totals']['present_controls_off']);
+        $screen = collect($report['screens'])->firstWhere('station_id', $this->station->id);
+        $this->assertSame(10 * 60, $screen['camera_switched_off']);
+        $this->assertSame(15 * 60, $screen['mic_switched_off']);
+        // A mic switched off is not "missing".
+        $this->assertSame(0, $screen['mic_missing']);
+
+        $this->artisan('usage:aggregate-daily', ['--start' => '2026-11-30', '--end' => '2026-11-30'])->assertSuccessful();
+        $daily = \Illuminate\Support\Facades\DB::table('screen_usage_daily')->where('user_id', 42)->get();
+        $this->assertSame(40 * 60, (int) $daily->sum('present'));
+        $this->assertSame(20 * 60, (int) $daily->sum('present_controls_off'));
     }
 }

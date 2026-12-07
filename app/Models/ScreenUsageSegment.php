@@ -22,24 +22,29 @@ class ScreenUsageSegment extends Model
     /**
      * tab (hidden): the Screen Project tab is hidden. device (virtual): the camera is a
      * virtual one. liveness (static): the face has not moved at all, as a photo.
+     * share (screen / audio / link): the manager shared to the station (`room`).
+     * control: a remote change the manager made to a station, a moment (started = ended);
+     * these are not kept here but in screen_control_events (ScreenControlEvent).
      */
-    public const KINDS = ['session', 'main', 'camera', 'mic', 'talk_all', 'tab', 'device', 'liveness'];
+    public const KINDS = ['session', 'main', 'camera', 'mic', 'talk_all', 'tab', 'device', 'liveness', 'share', 'control'];
     /** camera `unverified`: on and uncovered, but the face detector could not run. Never present. */
-    public const STATES = ['visible', 'no_face', 'covered', 'unverified', 'open', 'dead', 'hidden', 'virtual', 'static'];
+    public const STATES = ['visible', 'no_face', 'covered', 'unverified', 'open', 'dead', 'hidden', 'virtual', 'static',
+        'screen', 'audio', 'link'];
     public const SURFACES = ['page', 'pip'];
 
     public const SURFACE_STATION = 'station';
     /**
      * Station rows, kind => states: st_online (the manager is connected to the station),
      * st_display (its page really on screen, or not), st_audio (its speaker really audible in
-     * the room, or not), st_camera (its camera), st_mic (only trouble is recorded).
+     * the room, or not), st_camera (its camera), st_mic (only trouble is recorded). Camera and
+     * mic `off`: switched off from the dashboard by a manager (who: screen_control_events).
      */
     public const STATION_KINDS = [
         'st_online' => [null],
         'st_display' => ['shown', 'hidden'],
         'st_audio' => ['heard', 'silent'],
-        'st_camera' => ['ok', 'covered', 'missing'],
-        'st_mic' => ['missing', 'dead'],
+        'st_camera' => ['ok', 'covered', 'missing', 'off'],
+        'st_mic' => ['missing', 'dead', 'off'],
     ];
 
     protected $fillable = [

@@ -1,6 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 
+use App\Models\ScreenControlEvent;
 use App\Models\ScreenUsageSegment;
 use App\Models\Station;
 use App\Models\Store;
@@ -43,6 +44,9 @@ class ScreenUsageReportController extends Controller
         'Unheard hours' => 'talking_unheard',
         'Unconfirmed present hours' => 'present_unconfirmed',
         'Unconfirmed talking hours' => 'talking_unconfirmed',
+        // Taken off Present: every station showing the manager had its camera or mic switched off from the dashboard.
+        'Controls off hours' => 'present_controls_off',
+        'Sharing hours' => 'sharing',
     ];
 
     /** The per-station export: the same columns, cut by the station in the main tile. */
@@ -72,6 +76,9 @@ class ScreenUsageReportController extends Controller
         'Unheard hours' => 'talking_unheard',
         'Unconfirmed present hours' => 'present_unconfirmed',
         'Unconfirmed talking hours' => 'talking_unconfirmed',
+        // Taken off Present: every station showing the manager had its camera or mic switched off from the dashboard.
+        'Controls off hours' => 'present_controls_off',
+        'Sharing hours' => 'sharing',
     ];
 
     private const NOT_HOURS = ['date', 'store', 'station_id', 'station', 'user_id', 'name', 'visits', 'kicks'];
@@ -547,7 +554,16 @@ class ScreenUsageReportController extends Controller
             ->orderBy('started_at')
             ->get(['id', 'store_id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds', 'end_reason']);
 
-        $stations = Station::whereIn('id', $segments->pluck('station_id')->filter()->unique())->pluck('name', 'id');
+        // The remote changes this manager made to stations over the same time: the control log.
+        $controls = ScreenControlEvent::whereIn('store_id', array_keys($stores))
+            ->where('user_id', $data['user_id'])
+            ->where('happened_at', '>=', $from)
+            ->where('happened_at', '<', $to)
+            ->orderBy('happened_at')
+            ->limit(2000)
+            ->get(['id', 'store_id', 'station_id', 'action', 'value', 'happened_at']);
+
+        $stations = Station::whereIn('id', $segments->pluck('station_id')->merge($controls->pluck('station_id'))->filter()->unique())->pluck('name', 'id');
 
         return response()->json([
             'segments' => $segments->map(fn ($s) => [
@@ -561,6 +577,14 @@ class ScreenUsageReportController extends Controller
                 'ended_at' => $s->ended_at->toIso8601String(),
                 'talking_seconds' => $s->talking_seconds,
                 'end_reason' => $s->end_reason,
+            ])->values(),
+            'controls' => $controls->map(fn ($c) => [
+                'id' => $c->id,
+                'store' => $stores[$c->store_id] ?? null,
+                'station' => $c->station_id ? ($stations[$c->station_id] ?? "#{$c->station_id}") : null,
+                'action' => $c->action,
+                'value' => $c->value,
+                'at' => $c->happened_at->toIso8601String(),
             ])->values(),
         ]);
     }
