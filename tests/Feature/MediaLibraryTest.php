@@ -140,6 +140,28 @@ class MediaLibraryTest extends TestCase
         $this->assertTrue($new->contains('station_id', $this->aDrive->id));
     }
 
+    public function test_only_the_chosen_screens_get_it(): void
+    {
+        $this->broadcast(['1001', '1002'], ['stations' => [$this->a2->id, $this->aDrive->id, $this->b1->id]])->assertStatus(202);
+
+        $this->assertEqualsCanonicalizing(
+            [$this->a2->id, $this->aDrive->id, $this->b1->id],
+            StationMedia::pluck('station_id')->all(),
+        );
+        $this->assertSame(3, MediaBroadcast::sole()->stations_count);
+        $this->assertEqualsCanonicalizing(['front-1001', 'drivethru-1001', 'make-1002'], array_column($this->pushed, 'room'));
+    }
+
+    public function test_a_chosen_screen_must_be_at_a_chosen_store(): void
+    {
+        $other = Station::create(['store_id' => 9, 'name' => 'Make line', 'room_name' => 'make-1003', 'type' => Station::TYPE_STANDARD]);
+
+        $this->broadcast(['1001'], ['stations' => [$this->a1->id, $other->id]])->assertStatus(422);
+
+        $this->assertSame(0, MediaBroadcast::count());
+        $this->assertSame(0, StationMedia::count());
+    }
+
     public function test_a_store_without_stations_is_reported_and_the_rest_still_get_it(): void
     {
         Station::where('store_id', 7)->delete();

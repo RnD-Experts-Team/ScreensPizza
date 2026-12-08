@@ -11,7 +11,8 @@ use Illuminate\Support\Facades\Storage;
 
 /**
  * Copies a broadcast's master file to every store it was sent to: ONE copy per store, which
- * every station of that store points at (the Drive Thru only when asked). Optionally made the
+ * the chosen stations of that store point at (no choice = every station, the Drive Thru only
+ * when asked). Optionally made the
  * primary media of those stations. Each store's stations hear about it at once (StationMediaPush).
  *
  * Safe to run again on an unfinished broadcast: stores already done are skipped.
@@ -85,13 +86,18 @@ class MediaBroadcaster
             throw new \RuntimeException('Store not found.');
         }
 
+        $chosen = $broadcast->stations;
         $stations = Station::where('store_id', $store->id)
-            ->when(!$broadcast->include_drive_thru, fn ($q) => $q->where('type', '!=', Station::TYPE_DRIVE_THROUGH))
+            ->when(
+                $chosen !== null,
+                fn ($q) => $q->whereIn('id', $chosen),
+                fn ($q) => $q->when(!$broadcast->include_drive_thru, fn ($q) => $q->where('type', '!=', Station::TYPE_DRIVE_THROUGH)),
+            )
             ->orderBy('id')
             ->get();
 
         if ($stations->isEmpty()) {
-            throw new \RuntimeException('The store has no stations.');
+            throw new \RuntimeException($chosen !== null ? 'None of the chosen screens are at this store any more.' : 'The store has no stations.');
         }
 
         $extension = pathinfo($master, PATHINFO_EXTENSION);
