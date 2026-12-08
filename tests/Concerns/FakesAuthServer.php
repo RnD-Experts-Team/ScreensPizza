@@ -15,6 +15,10 @@ trait FakesAuthServer
 {
     protected bool $tokenAuthorized = true;
 
+    /** The caller's GLOBAL permissions and roles, as pizzasys returns them (read on every call). */
+    protected array $tokenPermissions = [];
+    protected array $tokenRoles = [];
+
     /**
      * Registered ONCE per test. Http::fake() MERGES stubs and the first match
      * wins, so re-faking mid-test would silently keep the original response:
@@ -38,8 +42,8 @@ trait FakesAuthServer
                 'active' => true,
                 'subject_type' => 'user',
                 'user' => ['id' => 42, 'name' => 'Maria Manager'],
-                'roles' => [],
-                'permissions' => [],
+                'roles' => $this->tokenRoles,
+                'permissions' => $this->tokenPermissions,
                 'ext' => ['authorized' => $this->tokenAuthorized],
             ]),
         ]);

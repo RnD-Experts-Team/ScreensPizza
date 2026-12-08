@@ -9,6 +9,7 @@ use App\Http\Controllers\LivekitTokenController;
 use App\Http\Controllers\StationMediaController;
 use App\Http\Controllers\ScreenUsageController;
 use App\Http\Controllers\ScreenUsageReportController;
+use App\Http\Controllers\ScreenVisitController;
 use App\Http\Controllers\ReportDatasetController;
 use App\Reports\ReportDatasets;
 use Illuminate\Support\Facades\Route;
@@ -77,6 +78,11 @@ Route::prefix('{storeId}')->middleware(['throttle:api', 'auth.token.store'])
         Route::post('/tokens/stations/{station}', [LivekitTokenController::class, 'station'])->withoutMiddleware('auth.token.store')->middleware('throttle:station-token');
         Route::post('/tokens/supervisor', [LivekitTokenController::class, 'supervisor']);
         Route::post('/tokens/observer', [LivekitTokenController::class, 'observer']);
+        // Holders of the drive-thru permission: the Drive Thru, and timed visits to the other
+        // stations (their own identity, cut off at the deadline, extended in the last minute).
+        Route::post('/tokens/drive-thru', [ScreenVisitController::class, 'driveThru']);
+        Route::post('/tokens/visit', [ScreenVisitController::class, 'start']);
+        Route::post('/tokens/visit/{visit}/extend', [ScreenVisitController::class, 'extend'])->whereNumber('visit');
         Route::post('/usage/segments', [ScreenUsageController::class, 'store'])->withoutMiddleware('throttle:api')->middleware('throttle:api-poll');
     });
 

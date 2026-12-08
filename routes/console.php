@@ -16,3 +16,10 @@ Schedule::command('usage:aggregate-daily')
     ->timezone('America/New_York')
     ->withoutOverlapping()
     ->onOneServer();
+
+// Timed station visits (drive-thru permission): cut off the ones whose time is up. The browser
+// leaves on its own at the deadline; this holds it for one that doesn't.
+Schedule::command('screens:end-visits')
+    ->everyFifteenSeconds()
+    ->withoutOverlapping()
+    ->onOneServer();
