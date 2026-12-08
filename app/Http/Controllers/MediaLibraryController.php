@@ -21,7 +21,7 @@ use Illuminate\Support\Str;
  *  - GET    /media-library?stores[]=…           every station's media at those stores + recent uploads
  *  - POST   /media-library/uploads              {stores[], total_chunks} → upload_id
  *  - POST   /media-library/uploads/{id}/chunks/{i}?store=X   one chunk (X = one of the upload's stores)
- *  - POST   /media-library/uploads/{id}/complete {stores[], …}  assembles the file ONCE, then
+ *  - POST   /media-library/uploads/{id}/complete {stores[], stations[]?, …}  assembles the file ONCE, then
  *           MediaBroadcaster copies it once per store, after the response (202)
  *  - POST   /media-library/media/primary        {stores[], ids[]} make each the primary of its station
  *  - DELETE /media-library/media                {stores[], ids[]} delete them
@@ -207,6 +207,9 @@ class MediaLibraryController extends Controller
             'height' => 'nullable|integer|min:1',
             'is_primary' => 'nullable|boolean',
             'include_drive_thru' => 'nullable|boolean',
+            // The screens to put it on; leave out for every station of each store.
+            'stations' => 'nullable|array|min:1|max:5000',
+            'stations.*' => 'required|integer|distinct',
         ]);
 
         $meta = $this->uploadMeta($request, $uploadId);
@@ -217,7 +220,16 @@ class MediaLibraryController extends Controller
         if ((int) $data['total_chunks'] !== (int) $meta['total_chunks']) {
             abort(422, 'total_chunks does not match the upload.');
         }
-        $this->resolveStores($data['stores']);
+        $stores = $this->resolveStores($data['stores']);
+
+        // Every chosen screen must be at one of the chosen stores (what pizzasys checked).
+        $stations = isset($data['stations']) ? array_map('intval', $data['stations']) : null;
+        if ($stations !== null) {
+            $found = Station::whereIn('id', $stations)->whereIn('store_id', array_keys($stores))->count();
+            if ($found !== count($stations)) {
+                abort(422, 'Some of the chosen screens are not at the chosen stores.');
+            }
+        }
 
         $master = $this->assemble($uploadId, $data);
 
@@ -235,6 +247,7 @@ class MediaLibraryController extends Controller
             'include_drive_thru' => (bool) ($data['include_drive_thru'] ?? false),
             'master_path' => $master,
             'stores' => array_values($data['stores']),
+            'stations' => $stations,
             'status' => MediaBroadcast::STATUS_PENDING,
         ]);
 
