@@ -7,7 +7,9 @@ use Illuminate\Http\Request;
 /**
  * Who gets the Drive Thru and timed visits, read from what pizzasys returned for the
  * caller's token (AuthTokenStoreScopeMiddleware puts it on the request). The drive-thru
- * permission is held globally, so the global permission list is the right one to read.
+ * permission normally comes through a role held AT the store: pizzasys lists the caller's
+ * permissions at the request's store in ext.store.per_store_permissions when the route's
+ * rule is scoped (as /tokens/supervisor is). A global grant counts too.
  */
 final class DriveThruAccess
 {
@@ -15,9 +17,20 @@ final class DriveThruAccess
 
     public static function holdsPermission(Request $request): bool
     {
-        $permissions = (array) $request->attributes->get('authz_permissions', []);
+        $permission = config('livekit.drive_thru_permission');
 
-        return in_array(config('livekit.drive_thru_permission'), $permissions, true);
+        if (in_array($permission, (array) $request->attributes->get('authz_permissions', []), true)) {
+            return true;
+        }
+
+        $perStore = (array) data_get($request->attributes->get('authz_ext', []), 'store.per_store_permissions', []);
+        foreach ($perStore as $permissions) {
+            if (in_array($permission, (array) $permissions, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static function isSuperAdmin(Request $request): bool

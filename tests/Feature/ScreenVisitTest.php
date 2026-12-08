@@ -59,9 +59,10 @@ class ScreenVisitTest extends TestCase
         $this->removed[] = [$room, $identity];
     }
 
+    /** The permission through a role held at the store, as it is given. */
     private function asDriveThruHolder(): void
     {
-        $this->tokenPermissions = ['drive thru'];
+        $this->tokenStorePermissions = [3 => ['screens user', 'drive thru']];
     }
 
     private function startVisit(array $stations = [])
@@ -275,6 +276,22 @@ class ScreenVisitTest extends TestCase
         $this->postJson('/api/1001/tokens/supervisor', [], $this->headers())
             ->assertForbidden()
             ->assertJsonPath('error', 'visit_required');
+    }
+
+    public function test_a_global_grant_also_sends_holders_to_visits(): void
+    {
+        $this->tokenPermissions = ['drive thru'];
+
+        $this->postJson('/api/1001/tokens/supervisor', [], $this->headers())
+            ->assertForbidden()
+            ->assertJsonPath('error', 'visit_required');
+    }
+
+    public function test_store_managers_without_the_permission_keep_supervisor_tokens(): void
+    {
+        $this->tokenStorePermissions = [3 => ['screens user', 'reports view']];
+
+        $this->postJson('/api/1001/tokens/supervisor', [], $this->headers())->assertOk();
     }
 
     public function test_super_admins_keep_untimed_supervisor_tokens(): void

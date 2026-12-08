@@ -18,6 +18,8 @@ trait FakesAuthServer
     /** The caller's GLOBAL permissions and roles, as pizzasys returns them (read on every call). */
     protected array $tokenPermissions = [];
     protected array $tokenRoles = [];
+    /** The caller's permissions at the request's store (pizzasys id => names), as a scoped rule reports them. */
+    protected array $tokenStorePermissions = [];
 
     /**
      * Registered ONCE per test. Http::fake() MERGES stubs and the first match
@@ -44,7 +46,10 @@ trait FakesAuthServer
                 'user' => ['id' => 42, 'name' => 'Maria Manager'],
                 'roles' => $this->tokenRoles,
                 'permissions' => $this->tokenPermissions,
-                'ext' => ['authorized' => $this->tokenAuthorized],
+                'ext' => [
+                    'authorized' => $this->tokenAuthorized,
+                    'store' => ['store_mode' => 'scoped', 'per_store_permissions' => $this->tokenStorePermissions],
+                ],
             ]),
         ]);
     }
