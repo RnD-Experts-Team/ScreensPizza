@@ -29,12 +29,12 @@ class ScreenUsageReport
 {
     /** Only these kinds of seconds per manager are kept; see build(). */
     private const LISTS = ['session', 'pip', 'visible', 'no_face', 'covered', 'unverified', 'camera', 'mic', 'dead', 'talk_all',
-        'tab_hidden', 'virtual', 'static', 'shown', 'hidden'];
+        'tab_hidden', 'virtual', 'static', 'shown', 'hidden', 'share', 'station_off', 'shown_ok'];
 
     /** The durations and counts of a dailyRows() row, as stored in screen_usage_daily. */
     public const METRICS = ['on_screen', 'present', 'away', 'no_face', 'covered', 'camera_off', 'mic_open',
         'talking', 'silent', 'dead_mic', 'talk_all', 'pip', 'visits', 'kicks', 'present_blocked', 'talking_unheard',
-        'present_unconfirmed', 'talking_unconfirmed'];
+        'present_unconfirmed', 'talking_unconfirmed', 'present_controls_off', 'sharing'];
 
     /** Work days are counted in the stores' clock. */
     public const WORK_DAY_TIMEZONE = 'America/New_York';
@@ -118,6 +118,9 @@ class ScreenUsageReport
                 'covered' => $this->total($w['covered'] ?? []),
                 'camera_missing' => $this->total($w['camera_missing'] ?? []),
                 'mic_missing' => $this->total($w['mic_missing'] ?? []),
+                // Switched off from the dashboard by a manager (who: the control log).
+                'camera_switched_off' => $this->total($w['camera_switched_off'] ?? []),
+                'mic_switched_off' => $this->total($w['mic_switched_off'] ?? []),
                 // Online with no verdict on the page or the speaker: the check could not run.
                 'unchecked_display' => $this->total($this->subtract($this->subtract($w['online'] ?? [], $w['shown'] ?? []), $w['hidden'] ?? [])),
                 'unchecked_audio' => $this->total($this->subtract($this->subtract($w['online'] ?? [], $w['heard'] ?? []), $w['silent'] ?? [])),
@@ -153,8 +156,8 @@ class ScreenUsageReport
         foreach ($query->cursor() as $s) {
             $key = match ($s->kind) {
                 'st_online' => 'online',
-                'st_camera' => ['covered' => 'covered', 'missing' => 'camera_missing'][$s->state] ?? null,
-                'st_mic' => 'mic_missing',
+                'st_camera' => ['covered' => 'covered', 'missing' => 'camera_missing', 'off' => 'camera_switched_off'][$s->state] ?? null,
+                'st_mic' => $s->state === 'off' ? 'mic_switched_off' : 'mic_missing',
                 'st_display', 'st_audio' => $s->state,
                 default => null,
             };
@@ -324,7 +327,7 @@ class ScreenUsageReport
             if ($u === null) {
                 $u = ['name' => null, 'stores' => [], 'last_seen' => 0, 'kicks' => 0, 'talking' => 0.0, 'talk_all_talking' => 0.0,
                     'lists' => array_fill_keys(self::LISTS, []), 'by_store' => [], 'main' => [], 'station_mic' => [], 'station_cam' => [],
-                    'st_audio' => [], 'st_online' => [], 'mic_spans' => []];
+                    'st_audio' => [], 'st_online' => [], 'mic_spans' => [], 'shown_by' => [], 'off_by' => []];
             }
             $u['name'] = $s->user_name ?: $u['name'];
             $storeId = (int) $s->store_id;
@@ -381,6 +384,18 @@ class ScreenUsageReport
                     // What the station saw while this manager was connected to it.
                     case 'st_display':
                         $u['lists'][$s->state === 'hidden' ? 'hidden' : 'shown'][] = $iv;
+                        if ($s->state !== 'hidden' && $station !== null) {
+                            $u['shown_by'][$station][] = $iv;
+                        }
+                        break;
+                    case 'st_camera':
+                    case 'st_mic':
+                        if ($s->state === 'off' && $station !== null) {
+                            $u['off_by'][$station][] = $iv;
+                        }
+                        break;
+                    case 'share':
+                        $u['lists']['share'][] = $iv;
                         break;
                     case 'st_audio':
                         if ($station !== null) {
@@ -412,7 +427,7 @@ class ScreenUsageReport
 
         $out = [];
         foreach ($users as $uid => $u) {
-            $sets = $this->derive($u['lists']);
+            $sets = $this->derive($this->withControls($u['lists'], $u['shown_by'], $u['off_by']));
             $t = fn (array $ivs) => $this->total($ivs);
 
             // Talking checked against the station it was said to: heard while its speaker was
@@ -445,7 +460,8 @@ class ScreenUsageReport
             foreach ($u['by_store'] as $storeId => $s) {
                 $byStore[$storeId] = [
                     'on_screen' => $t($this->merge($s['session'] ?? [])),
-                    'present' => $t($this->subtract($this->subtract($this->merge($s['visible'] ?? []), $sets['present_blocked']), $sets['present_unconfirmed'])),
+                    'present' => $t($this->subtract($this->subtract($this->subtract($this->merge($s['visible'] ?? []), $sets['present_blocked']),
+                        $sets['present_unconfirmed']), $sets['present_controls_off'])),
                     'talking' => max(0, ($s['talking'] ?? 0) - ($lostByStore[$storeId] ?? 0)),
                     'kicks' => $s['kicks'] ?? 0,
                 ];
@@ -478,6 +494,8 @@ class ScreenUsageReport
                     'talking_unheard' => $unheard,
                     'present_unconfirmed' => $t($sets['present_unconfirmed']),
                     'talking_unconfirmed' => $unconfirmedTalk,
+                    'present_controls_off' => $t($sets['present_controls_off']),
+                    'sharing' => $t($sets['sharing']),
                     'unverified' => $t($sets['unverified']),
                     'present_tab_hidden' => $t($sets['present_tab_hidden']),
                     'virtual_cam' => $t($sets['virtual_cam']),
@@ -623,6 +641,8 @@ class ScreenUsageReport
                 'talking_unheard' => (int) round($m['talking_unheard'] ?? 0),
                 'present_unconfirmed' => $m['present_unconfirmed'] ?? 0,
                 'talking_unconfirmed' => (int) round($m['talking_unconfirmed'] ?? 0),
+                'present_controls_off' => $m['present_controls_off'] ?? 0,
+                'sharing' => $m['sharing'] ?? 0,
                 'unverified' => $m['unverified'] ?? 0,
                 'present_tab_hidden' => $m['present_tab_hidden'] ?? 0,
                 'virtual_cam' => $m['virtual_cam'] ?? 0,
@@ -690,6 +710,8 @@ class ScreenUsageReport
                 'talking_unheard' => $sum('talking_unheard'),
                 'present_unconfirmed' => $sum('present_unconfirmed'),
                 'talking_unconfirmed' => $sum('talking_unconfirmed'),
+                'present_controls_off' => $sum('present_controls_off'),
+                'sharing' => $sum('sharing'),
                 'unverified' => $sum('unverified'),
                 'present_tab_hidden' => $sum('present_tab_hidden'),
                 'virtual_cam' => $sum('virtual_cam'),
@@ -768,7 +790,8 @@ class ScreenUsageReport
             }
             $g = &$groups[$s->user_id.'|'.$s->store_id];
             $g ??= ['user_id' => (int) $s->user_id, 'store_id' => (int) $s->store_id, 'name' => null,
-                'lists' => array_fill_keys(self::LISTS, []), 'tiles' => [], 'mic_spans' => [], 'kicks' => [], 'st_audio' => [], 'st_online' => []];
+                'lists' => array_fill_keys(self::LISTS, []), 'tiles' => [], 'mic_spans' => [], 'kicks' => [], 'st_audio' => [], 'st_online' => [],
+                'shown_by' => [], 'off_by' => []];
             $g['name'] = $s->user_name ?: $g['name'];
 
             foreach ($pieces as [$a, $b]) {
@@ -807,6 +830,18 @@ class ScreenUsageReport
                     // What the station saw while this manager was connected to it.
                     case 'st_display':
                         $g['lists'][$s->state === 'hidden' ? 'hidden' : 'shown'][] = $iv;
+                        if ($s->state !== 'hidden' && $s->station_id !== null) {
+                            $g['shown_by'][(int) $s->station_id][] = $iv;
+                        }
+                        break;
+                    case 'st_camera':
+                    case 'st_mic':
+                        if ($s->state === 'off' && $s->station_id !== null) {
+                            $g['off_by'][(int) $s->station_id][] = $iv;
+                        }
+                        break;
+                    case 'share':
+                        $g['lists']['share'][] = $iv;
                         break;
                     case 'st_audio':
                         if ($s->station_id !== null) {
@@ -832,7 +867,7 @@ class ScreenUsageReport
 
         $rows = [];
         foreach ($groups as $g) {
-            $sets = $this->derive($g['lists']);
+            $sets = $this->derive($this->withControls($g['lists'], $g['shown_by'], $g['off_by']));
             // The daily rows keep build()'s original columns, plus the blocked, unheard and unconfirmed time.
             unset($sets['mic_off'], $sets['unverified'], $sets['present_tab_hidden'], $sets['virtual_cam'], $sets['static_face'],
                 $sets['present_delivered']);
@@ -929,6 +964,8 @@ class ScreenUsageReport
                         'talking_unheard' => $rawUnheard[$d][$part] ?? 0,
                         'present_unconfirmed' => $m['present_unconfirmed'] ?? 0,
                         'talking_unconfirmed' => $rawUnconfirmed[$d][$part] ?? 0,
+                        'present_controls_off' => $m['present_controls_off'] ?? 0,
+                        'sharing' => $m['sharing'] ?? 0,
                     ];
                     if (array_filter(array_slice($row, 6)) !== []) {
                         $rows[] = $row;
@@ -1031,7 +1068,7 @@ class ScreenUsageReport
      * the segments. For long ranges (a year and more), where reading every row would be too slow.
      *
      * @param  array<int, string>  $stores  store id => store number
-     * @return array<string, array<string, array{present:int|float, talking:int|float}>>  store number => date => sums
+     * @return array<string, array<string, array{present:int|float, talking:int|float, present_controls_off:int|float, sharing:int|float}>>  store number => date => sums
      */
     public function workDayTotals(array $stores, string $start, string $end): array
     {
@@ -1043,9 +1080,11 @@ class ScreenUsageReport
                 ->whereBetween('work_date', [$start, $end])
                 ->whereIn('store_id', array_keys($stores))
                 ->groupBy('store_id', 'work_date')
-                ->selectRaw('store_id, work_date, SUM(present) as present, SUM(talking) as talking');
+                ->selectRaw('store_id, work_date, SUM(present) as present, SUM(talking) as talking, '
+                    .'SUM(present_controls_off) as present_controls_off, SUM(sharing) as sharing');
             foreach ($query->get() as $r) {
-                $out[$stores[$r->store_id]][substr((string) $r->work_date, 0, 10)] = ['present' => (int) $r->present, 'talking' => (int) $r->talking];
+                $out[$stores[$r->store_id]][substr((string) $r->work_date, 0, 10)] = ['present' => (int) $r->present, 'talking' => (int) $r->talking,
+                    'present_controls_off' => (int) $r->present_controls_off, 'sharing' => (int) $r->sharing];
             }
         }
 
@@ -1054,6 +1093,8 @@ class ScreenUsageReport
                 $m = &$out[$row['store']][$date];
                 $m['present'] = ($m['present'] ?? 0) + $row['present'];
                 $m['talking'] = ($m['talking'] ?? 0) + $row['talking'];
+                $m['present_controls_off'] = ($m['present_controls_off'] ?? 0) + ($row['present_controls_off'] ?? 0);
+                $m['sharing'] = ($m['sharing'] ?? 0) + ($row['sharing'] ?? 0);
                 unset($m);
             }
         }
@@ -1201,7 +1242,11 @@ class ScreenUsageReport
         // this manager connected with its page on screen. A face no station reported on is
         // unconfirmed and not present. Before that moment such time stayed present.
         $unconfirmed = $this->intersect($this->subtract($this->subtract($face, $l['shown']), $l['hidden']), $this->verifiedPart());
-        $present = $this->subtract($this->subtract($face, $blocked), $unconfirmed);
+        // Station controls: while every station showing the manager had its camera or mic
+        // switched off from the dashboard, the manager could not see or hear the store, so the
+        // time is not counted as present (controls_off). Any one station with both on is enough.
+        $controlsOff = $this->subtract($this->intersect($delivered, $l['station_off']), $l['shown_ok']);
+        $present = $this->subtract($this->subtract($this->subtract($face, $blocked), $unconfirmed), $controlsOff);
         $covered = $this->subtract($l['covered'], $face);
         // Where tiles disagree about one moment: a face, then covered, then unverified, then
         // no face (the same order as the dashboard's live totals, lib/screen-usage/live-totals.ts).
@@ -1219,6 +1264,8 @@ class ScreenUsageReport
             'present_delivered' => $delivered,
             'present_blocked' => $blocked,
             'present_unconfirmed' => $unconfirmed,
+            'present_controls_off' => $controlsOff,
+            'sharing' => $l['share'],
             'present_tab_hidden' => $this->intersect($present, $l['tab_hidden']),
             'virtual_cam' => $l['virtual'],
             'static_face' => $this->intersect($present, $l['static']),
@@ -1229,6 +1276,28 @@ class ScreenUsageReport
             'talk_all' => $l['talk_all'],
             'pip' => $l['pip'],
         ];
+    }
+
+    /**
+     * Adds the station-control lists derive() reads: station_off, when some station showing the
+     * manager had its camera or mic switched off by a manager, and shown_ok, when some station
+     * showed the manager with both on.
+     *
+     * @param  array<string, list<array{0:int,1:int}>>  $lists
+     * @param  array<int, list<array{0:int,1:int}>>  $shownBy  station id => st_display shown
+     * @param  array<int, list<array{0:int,1:int}>>  $offBy  station id => st_camera / st_mic off
+     * @return array<string, list<array{0:int,1:int}>>
+     */
+    private function withControls(array $lists, array $shownBy, array $offBy): array
+    {
+        $ok = [];
+        foreach ($shownBy as $station => $shown) {
+            $ok = array_merge($ok, $this->subtract($this->merge($shown), $this->merge($offBy[$station] ?? [])));
+        }
+        $lists['station_off'] = array_merge([], ...array_values($offBy));
+        $lists['shown_ok'] = $ok;
+
+        return $lists;
     }
 
     /** @param array<int, array{0:int,1:int}> $ivs */

@@ -168,6 +168,29 @@ installations, and that active hours have no effect when it is enabled. With a u
   They can only be reached with a working input device, and the PC never stops at the logon screen.
 - **Ctrl+Alt+Del screen.** Task Manager, lock, change password and sign out are removed for the kiosk user. The screen itself cannot be removed. It needs a keyboard.
 
+### Monitor choice (one monitor, the other, or both)
+
+A manager picks **Monitor** in a station's sliders panel on the Screens page: *Monitor 1*, *Monitor 2* or *Both (same picture)*.
+The station page saves the choice and puts it at the end of its window title (`[display=1]`, `[display=2]`, `[display=both]`).
+The watchdog reads it every 2 s. No server is involved.
+
+- **Both:** `DisplaySwitch.exe /clone` (Windows *Duplicate*), and any media window is closed.
+- **1 or 2:**
+  - `DisplaySwitch.exe /extend`.
+  - The station window is moved over the chosen monitor. Monitor 1 is the Windows main display; the others are numbered left to right.
+  - A second, muted app window, `<station url>?display=media` titled `Station media [station-media]`, is opened on the other monitor and made full screen with F11. It shows only the station's media library item, or the background logo when there is none.
+  - The media window gets its media from the station page inside the same browser (BroadcastChannel and the media cache). It never joins the call and never uses the link.
+- **No choice made:** nothing changes (the behaviour before this feature).
+- **Limits:**
+  - DisplaySwitch runs at most once per 2 minutes, and only when the choice changes.
+  - A window is moved at most once per 10 s.
+  - The media window is opened at most once per minute.
+  - Newer Windows builds that want numbers instead are retried with `2` (duplicate) or `3` (extend).
+- **Station window, not just the browser:** with two windows open, the watchdog finds the station window by its title. It judges full screen and gives focus to that window only. If only the media window is left, it closes it, so the station window is started again.
+- **Chrome `--kiosk` installs** have one window only: no media window there.
+
+Not verified on two-monitor station hardware yet: test on one pilot PC with two monitors first.
+
 ## Edition notes
 
 - Designed for Windows 10/11 **Pro**. Nothing in the kit needs Enterprise or Education.

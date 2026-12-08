@@ -251,12 +251,12 @@ class ScreenUsageTest extends TestCase
             'stores' => ['1001'], 'from' => '2026-10-12T00:00:00Z', 'to' => '2026-10-13T00:00:00Z', 'tz' => 'UTC',
         ]))->assertOk()->json();
 
-        $this->assertSame(['connected' => 7200 + 1800, 'present' => 3600 + 1800, 'talking' => 600], $r['totals']);
+        $this->assertSame(['connected' => 7200 + 1800, 'present' => 3600 + 1800, 'talking' => 600, 'controls_off' => 0, 'sharing' => 0], $r['totals']);
         $this->assertSame(['Maria Manager', 'Omar Manager'], array_column($r['managers'], 'name'));
         [$maria, $omar] = $r['managers'];
         $this->assertSame(['1001'], $maria['stores']);
         $this->assertSame([7200, 3600, 600], [$maria['connected'], $maria['present'], $maria['talking']]);
-        $this->assertSame([['station_id' => $this->station->id, 'connected' => 5400, 'present' => 3600, 'talking' => 600]], $maria['stations']);
+        $this->assertSame([['station_id' => $this->station->id, 'connected' => 5400, 'present' => 3600, 'talking' => 600, 'controls_off' => 0, 'sharing' => 0]], $maria['stations']);
         $this->assertSame([], $omar['stations']);
         // Every standard station is listed, the unwatched register too; only what the cards need.
         $this->assertSame(['Make line', 'Register'], array_column($r['stations'], 'name'));
@@ -402,8 +402,8 @@ class ScreenUsageTest extends TestCase
             ->assertJsonPath('filtering.quarter_start', '2026-09-08')
             ->assertJsonPath('filtering.year_start', '2025-12-30');
         $store = $res->json('by_store.1001');
-        $this->assertEquals(['start' => '2026-10-06', 'end' => '2026-10-12', 'video_hours' => 2, 'voice_hours' => 0.5], $store['week']['current']);
-        $this->assertEquals(['start' => '2026-09-29', 'end' => '2026-10-05', 'video_hours' => 1, 'voice_hours' => 0], $store['week']['previous']);
+        $this->assertEquals(['start' => '2026-10-06', 'end' => '2026-10-12', 'video_hours' => 2, 'voice_hours' => 0.5, 'controls_off_hours' => 0, 'sharing_hours' => 0], $store['week']['current']);
+        $this->assertEquals(['start' => '2026-09-29', 'end' => '2026-10-05', 'video_hours' => 1, 'voice_hours' => 0, 'controls_off_hours' => 0, 'sharing_hours' => 0], $store['week']['previous']);
         $this->assertEquals(0, $store['week']['same_week_last_year']['video_hours']);
         $this->assertEquals('2025-10-07', $store['week']['same_week_last_year']['start']);
         $this->assertEquals(3, $store['quarter']['current']['video_hours']);
@@ -411,12 +411,12 @@ class ScreenUsageTest extends TestCase
         $this->assertArrayNotHasKey('same_year_last_year', $store['year']);
 
         $detail = $store['week_detail'];
-        $this->assertEquals(['video_hours' => 1, 'voice_hours' => 0.5], $detail['columns']['landing']);
-        $this->assertEquals(['video_hours' => 1, 'voice_hours' => 0], $detail['columns']['others']);
-        $this->assertEquals(['video_hours' => 0, 'voice_hours' => 0], $detail['columns']['making']);
+        $this->assertEquals(['video_hours' => 1, 'voice_hours' => 0.5, 'controls_off_hours' => 0, 'sharing_hours' => 0], $detail['columns']['landing']);
+        $this->assertEquals(['video_hours' => 1, 'voice_hours' => 0, 'controls_off_hours' => 0, 'sharing_hours' => 0], $detail['columns']['others']);
+        $this->assertEquals(['video_hours' => 0, 'voice_hours' => 0, 'controls_off_hours' => 0, 'sharing_hours' => 0], $detail['columns']['making']);
         $this->assertEquals(['Landing', 'No main tile'], array_keys($detail['stations']));
         $this->assertCount(7, $detail['days']);
-        $this->assertEquals(['date' => '2026-10-12', 'video_hours' => 2, 'voice_hours' => 0.5], $detail['days'][6]);
+        $this->assertEquals(['date' => '2026-10-12', 'video_hours' => 2, 'voice_hours' => 0.5, 'controls_off_hours' => 0, 'sharing_hours' => 0], $detail['days'][6]);
 
         $this->withHeader('X-Secret-Key', 'wrong')->get('/api/usage/export/boots-on-the-ground?date=2026-10-12')->assertUnauthorized();
         $this->withHeader('X-Secret-Key', 'excel-secret')->get('/api/usage/export/boots-on-the-ground?date=12-10-2026')->assertUnprocessable();

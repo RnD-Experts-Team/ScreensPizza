@@ -1,6 +1,7 @@
 <?php
 namespace App\Http\Controllers;
 
+use App\Models\ScreenControlEvent;
 use App\Models\ScreenUsageSegment;
 use App\Models\Station;
 use App\Models\Store;
@@ -42,11 +43,17 @@ class ScreenUsageController extends Controller
             'segments.*.ended_at' => 'required|date',
             'segments.*.talking_seconds' => 'nullable|integer|min:0',
             'segments.*.end_reason' => 'nullable|string|max:32',
+            // kind `control` only: what the manager changed on the station, and to what.
+            'segments.*.action' => ['nullable', Rule::in(array_keys(ScreenControlEvent::ACTIONS))],
+            'segments.*.value' => 'nullable|string|max:120',
         ]);
 
         $stationIds = Station::where('store_id', $storeId)->pluck('id', 'room_name');
         $now = now();
         $rows = [];
+        $controls = [];
+        $userId = (int) $request->attributes->get('authz_user_id');
+        $userName = $request->attributes->get('authz_user_name');
 
         // Seconds to add to the client's timestamps; a few seconds of network delay are not skew.
         $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds($now, false) : 0;
@@ -68,6 +75,24 @@ class ScreenUsageController extends Controller
 
             $room = $segment['room'] ?? null;
             if ($segment['kind'] !== 'talk_all' && !isset($stationIds[$room])) {
+                continue;
+            }
+
+            // A remote change to a station: a moment in the control log, not a segment.
+            if ($segment['kind'] === 'control') {
+                if (!empty($segment['action'])) {
+                    $controls[] = [
+                        'id' => strtolower($segment['id']),
+                        'store_id' => $storeId,
+                        'station_id' => $stationIds[$room],
+                        'user_id' => $userId,
+                        'user_name' => $userName,
+                        'action' => $segment['action'],
+                        'value' => $segment['value'] ?? null,
+                        'happened_at' => $startedAt,
+                        'created_at' => $now,
+                    ];
+                }
                 continue;
             }
 
@@ -100,6 +125,10 @@ class ScreenUsageController extends Controller
 
         if ($rows !== []) {
             ScreenUsageSegment::upsert($rows, ['id'], ['ended_at', 'talking_seconds', 'end_reason', 'updated_at']);
+        }
+        // A re-sent event is already there: kept as it was.
+        if ($controls !== []) {
+            ScreenControlEvent::insertOrIgnore($controls);
         }
 
         return response()->noContent();

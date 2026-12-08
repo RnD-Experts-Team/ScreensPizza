@@ -716,6 +716,12 @@ public static class StationKioskWin
         SetForegroundWindow(hWnd);
         return GetForegroundWindow() == hWnd;
     }
+    // Presses F11 (full screen in the browser window that has the focus).
+    public static void PressF11()
+    {
+        keybd_event(0x7A, 0, 0, UIntPtr.Zero);
+        keybd_event(0x7A, 0, 2 /* KEYEVENTF_KEYUP */, UIntPtr.Zero);
+    }
     public static void MakeDpiAware()
     {
         try { if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) { return; } } catch (EntryPointNotFoundException) { }
@@ -738,6 +744,125 @@ public static class StationKioskWin
 "@
 [StationKioskWin]::MakeDpiAware()
 } catch { $guardOk = $false; Write-WatchdogLog ("full-screen guard off: " + $_.Exception.Message) }
+
+# Monitor choice made by a manager on the dashboard. The station page puts it at the end of its window
+# title ("[display=1]", "[display=2]", "[display=both]"); a second window titled "... [station-media]" shows
+# only the station's media on the other monitor. Without a choice in the title, nothing here changes anything.
+$displayOk = $guardOk
+if ($displayOk) {
+try {
+Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class StationKioskDisplay
+{
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public int dwFlags; }
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    delegate bool MonitorEnumProc(IntPtr monitor, IntPtr hdc, ref RECT rect, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hWnd, int flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    // "handle|title" of every visible, unowned top-level window of the given processes.
+    public static string[] Windows(uint[] pids)
+    {
+        HashSet<uint> ids = new HashSet<uint>(pids);
+        List<string> found = new List<string>();
+        EnumWindows(delegate (IntPtr h, IntPtr l)
+        {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (!ids.Contains(pid) || !IsWindowVisible(h) || GetWindow(h, 4 /* GW_OWNER */) != IntPtr.Zero) { return true; }
+            StringBuilder sb = new StringBuilder(512);
+            GetWindowText(h, sb, sb.Capacity);
+            if (sb.Length > 0) { found.Add(h.ToInt64().ToString() + "|" + sb.ToString()); }
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
+    }
+    // Left, top, width, height of every monitor: the Windows main display first, then left to right.
+    public static int[][] Monitors()
+    {
+        List<int[]> all = new List<int[]>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr m, IntPtr hdc, ref RECT r, IntPtr d)
+        {
+            MONITORINFO mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (GetMonitorInfo(m, ref mi))
+            {
+                RECT x = mi.rcMonitor;
+                all.Add(new int[] { x.Left, x.Top, x.Right - x.Left, x.Bottom - x.Top, (mi.dwFlags & 1) });
+            }
+            return true;
+        }, IntPtr.Zero);
+        all.Sort(delegate (int[] a, int[] b)
+        {
+            if (a[4] != b[4]) { return b[4] - a[4]; }
+            if (a[0] != b[0]) { return a[0] - b[0]; }
+            return a[1] - b[1];
+        });
+        return all.ToArray();
+    }
+    // True when the window is on the monitor with this rectangle (its nearest monitor).
+    public static bool IsOn(IntPtr hWnd, int[] rect)
+    {
+        MONITORINFO mi = new MONITORINFO();
+        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+        if (!GetMonitorInfo(MonitorFromWindow(hWnd, 2), ref mi)) { return false; }
+        return mi.rcMonitor.Left == rect[0] && mi.rcMonitor.Top == rect[1];
+    }
+    // Puts the window over the whole monitor with this rectangle.
+    public static bool Place(IntPtr hWnd, int[] rect)
+    {
+        return SetWindowPos(hWnd, IntPtr.Zero, rect[0], rect[1], rect[2], rect[3], 0x0040 /* SWP_SHOWWINDOW */ | 0x0020 /* SWP_FRAMECHANGED */);
+    }
+    public static void Close(IntPtr hWnd) { PostMessage(hWnd, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero); }
+}
+"@
+} catch { $displayOk = $false; Write-WatchdogLog ("monitor choice off: " + $_.Exception.Message) }
+}
+$mediaMarker = '[station-media]'
+$topology = ''                          # what this watchdog last set Windows to: 'clone', 'extend' or ''
+$lastTopologyAt = [datetime]::MinValue  # DisplaySwitch at most once per 2 minutes
+$lastDisplayMode = ''
+$lastPlaceAt = [datetime]::MinValue     # moving a window at most once per 10 s
+$lastMediaLaunchAt = [datetime]::MinValue
+$mediaFullscreened = @{}                # media window handles already sent F11
+
+# Switches Windows between showing the same picture on every monitor ('clone') and one desktop across
+# them ('extend'). Once per change of choice, and never more than once per 2 minutes.
+function Set-DisplayTopology {
+    param([string]$Kind)
+    if ($script:topology -eq $Kind) { return }
+    $now = Get-Date
+    if (($now - $script:lastTopologyAt).TotalSeconds -lt 120) { return }
+    $script:lastTopologyAt = $now
+    $exe = Join-Path $env:SystemRoot 'System32\DisplaySwitch.exe'
+    $before = [StationKioskWin]::MonitorCount()
+    try { Start-Process -FilePath $exe -ArgumentList "/$Kind" -WindowStyle Hidden -Wait -ErrorAction Stop } catch { Write-WatchdogLog ("DisplaySwitch /{0} failed: {1}" -f $Kind, $_.Exception.Message) }
+    Start-Sleep -Seconds 3
+    $after = [StationKioskWin]::MonitorCount()
+    # Newer Windows builds take numbers instead (2 = duplicate, 3 = extend).
+    if ((($Kind -eq 'clone') -and ($after -gt 1)) -or (($Kind -eq 'extend') -and ($after -eq 1) -and ($before -eq 1))) {
+        $num = if ($Kind -eq 'clone') { '2' } else { '3' }
+        try { Start-Process -FilePath $exe -ArgumentList $num -WindowStyle Hidden -Wait -ErrorAction Stop } catch { }
+        Start-Sleep -Seconds 3
+        $after = [StationKioskWin]::MonitorCount()
+    }
+    $script:topology = $Kind
+    $script:graceUntil = (Get-Date).AddSeconds(10)
+    Write-WatchdogLog ("monitors: Windows set to {0} ({1} monitor(s) before, {2} now)" -f $Kind, $before, $after)
+}
 
 $sessionId = (Get-Process -Id $PID).SessionId
 $startedAt = Get-Date
@@ -884,13 +1009,97 @@ while ($true) {
             $problem = 'no visible window'
             $target = $windows[0].MainWindowHandle
             foreach ($w in $visible) { $target = $w.MainWindowHandle; $problem = [StationKioskWin]::CoverageProblem($target); if (-not $problem) { break } }
+
+            # With a media window open, "the browser's main window" may be that one: look the station
+            # window up by its title instead, and judge and focus that one.
+            $stationHandle = [IntPtr]::Zero
+            $mediaHandles = @()
+            $displayMode = ''
+            if ($displayOk) {
+                $pids = [uint32[]]@($procs | ForEach-Object { [uint32]$_.Id })
+                foreach ($entry in @([StationKioskDisplay]::Windows($pids))) {
+                    $parts = $entry.Split([char]'|', 2)
+                    $h = [IntPtr][long]$parts[0]
+                    if ($parts[1].Contains($mediaMarker)) { $mediaHandles += $h }
+                    elseif ($stationHandle -eq [IntPtr]::Zero) {
+                        $stationHandle = $h
+                        if ($parts[1] -match '\[display=(1|2|both)\]$') { $displayMode = $Matches[1] }
+                    }
+                }
+                if ($stationHandle -ne [IntPtr]::Zero) {
+                    $target = $stationHandle
+                    $problem = [StationKioskWin]::CoverageProblem($target)
+                } elseif ($mediaHandles.Count -gt 0) {
+                    # Only the media window is left: close it, so the next round starts the station again.
+                    foreach ($h in $mediaHandles) { [StationKioskDisplay]::Close($h) }
+                    Write-WatchdogLog 'station window gone, media window closed'
+                }
+            }
+
+            if ($displayMode -and ($displayMode -ne $lastDisplayMode)) {
+                Write-WatchdogLog ("monitor choice: {0}" -f $displayMode)
+                $lastDisplayMode = $displayMode
+            }
+            if ($displayMode -eq 'both') {
+                Set-DisplayTopology 'clone'
+                foreach ($h in $mediaHandles) { [StationKioskDisplay]::Close($h) }
+            } elseif ($displayMode -and ($stationHandle -ne [IntPtr]::Zero)) {
+                Set-DisplayTopology 'extend'
+                $mons = @([StationKioskDisplay]::Monitors())
+                if ($mons.Count -gt 0) {
+                    $idx = [Math]::Min([int]$displayMode - 1, $mons.Count - 1)
+                    $want = $mons[$idx]
+                    if ((-not [StationKioskDisplay]::IsOn($stationHandle, $want)) -and (($now - $lastPlaceAt).TotalSeconds -ge 10)) {
+                        $lastPlaceAt = $now
+                        $ok = [StationKioskDisplay]::Place($stationHandle, $want)
+                        $graceUntil = $now.AddSeconds(5)
+                        Write-WatchdogLog ("station window moved to monitor {0} ({1}x{2}): {3}" -f ($idx + 1), $want[2], $want[3], $ok)
+                    }
+                    $other = @($mons | Where-Object { -not (($_[0] -eq $want[0]) -and ($_[1] -eq $want[1])) }) | Select-Object -First 1
+                    if ($null -eq $other) {
+                        foreach ($h in $mediaHandles) { [StationKioskDisplay]::Close($h) }
+                    } elseif ($mediaHandles.Count -eq 0) {
+                        if ([string]::Join(' ', @($cfg.BrowserArgs)) -match '--kiosk') {
+                            # Chrome kiosk mode has one window only.
+                        } elseif (($now - $lastMediaLaunchAt).TotalSeconds -ge 60) {
+                            $lastMediaLaunchAt = $now
+                            $sep = if ([string]$cfg.StationUrl -match '\?') { '&' } else { '?' }
+                            $mediaUrl = '{0}{1}display=media' -f $cfg.StationUrl, $sep
+                            Start-Process -FilePath $cfg.BrowserPath -ArgumentList @("--app=$mediaUrl", '--new-window') | Out-Null
+                            Write-WatchdogLog 'media window opened for the other monitor'
+                        }
+                    } else {
+                        $m = $mediaHandles[0]
+                        foreach ($h in @($mediaHandles | Select-Object -Skip 1)) { [StationKioskDisplay]::Close($h) }
+                        if (-not [StationKioskDisplay]::IsOn($m, $other)) {
+                            if (($now - $lastPlaceAt).TotalSeconds -ge 10) {
+                                $lastPlaceAt = $now
+                                [void][StationKioskDisplay]::Place($m, $other)
+                                $mediaFullscreened.Remove([long]$m)
+                            }
+                        } elseif (-not $mediaFullscreened.ContainsKey([long]$m)) {
+                            # The media window opens as a plain app window: F11 makes it full screen on its
+                            # monitor. Then the focus goes straight back to the station window.
+                            $mediaFullscreened[[long]$m] = $true
+                            [void][StationKioskWin]::Focus($m)
+                            Start-Sleep -Milliseconds 300
+                            [StationKioskWin]::PressF11()
+                            Start-Sleep -Milliseconds 500
+                            [void][StationKioskWin]::Focus($stationHandle)
+                            Write-WatchdogLog 'media window made full screen'
+                        }
+                    }
+                }
+            }
             # Focus guard. The page also counts itself hidden ("Screen covered") when it does not have the
             # keyboard focus. A browser started from this background script is often not given the focus
             # by Windows, and nothing on the station can click it. Four seconds of that and the focus is
             # handed back to the browser (what a click on the page through remote desktop does by hand).
             $fgPid = [StationKioskWin]::ForegroundProcessId()
             $ids = @($procs | ForEach-Object { [uint32]$_.Id })
-            if ($ids -contains $fgPid) {
+            $hasFocus = $ids -contains $fgPid
+            if ($stationHandle -ne [IntPtr]::Zero) { $hasFocus = [StationKioskDisplay]::GetForegroundWindow() -eq $stationHandle }
+            if ($hasFocus) {
                 if ($null -ne $unfocusedSince) { Write-WatchdogLog 'browser has the focus again' }
                 $unfocusedSince = $null
             } elseif ($null -eq $unfocusedSince) {
@@ -899,7 +1108,8 @@ while ($true) {
                 $lastFocusTry = $now
                 $fgName = 'none'
                 if ($fgPid -ne 0) { try { $fgName = (Get-Process -Id $fgPid -ErrorAction Stop).ProcessName } catch { $fgName = "pid $fgPid" } }
-                $ok = [StationKioskWin]::Focus($visible[0].MainWindowHandle)
+                $focusTo = if ($stationHandle -ne [IntPtr]::Zero) { $stationHandle } else { $visible[0].MainWindowHandle }
+                $ok = [StationKioskWin]::Focus($focusTo)
                 Write-WatchdogLog ("browser did not have the focus (it was on: {0}); focus given back: {1}" -f $fgName, $ok)
             }
 
