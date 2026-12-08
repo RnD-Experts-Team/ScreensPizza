@@ -23,3 +23,10 @@ Schedule::command('screens:end-visits')
     ->everyFifteenSeconds()
     ->withoutOverlapping()
     ->onOneServer();
+
+// Media sent to many stores is copied after the upload's response; this finishes any copy run a
+// deploy or crash stopped half-way.
+Schedule::command('screens:media-broadcasts:resume')
+    ->everyFiveMinutes()
+    ->withoutOverlapping()
+    ->onOneServer();

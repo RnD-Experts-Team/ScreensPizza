@@ -331,10 +331,15 @@ class ThrottleTest extends TestCase
         $this->assertSame(['POST api/{storeId}/tokens/stations/{station}'], $routesWith('throttle:station-token'));
         $this->assertSame(['GET api/{storeId}/stations'], $routesWith('throttle:api-public'));
         $this->assertSame(
-            ['POST api/{storeId}/stations/{station}/media/uploads/{upload}/chunks/{chunkIndex}'],
+            [
+                'POST api/media-library/uploads/{upload}/chunks/{chunkIndex}',
+                'POST api/{storeId}/stations/{station}/media/uploads/{upload}/chunks/{chunkIndex}',
+            ],
             $routesWith('throttle:api-upload-chunk'),
         );
         $this->assertSame([
+            'POST api/media-library/uploads',
+            'POST api/media-library/uploads/{upload}/complete',
             'POST api/{storeId}/stations/{station}/media/uploads',
             'POST api/{storeId}/stations/{station}/media/uploads/complete-bulk',
             'POST api/{storeId}/stations/{station}/media/uploads/{upload}/complete',

@@ -20,6 +20,19 @@ class LivekitRooms
     }
 
     /**
+     * Sends a reliable data message to everyone in a room (the station screens listen on it).
+     * Throws when LiveKit refuses, e.g. no such room because the station is offline.
+     */
+    public function sendData(string $room, string $data, string $topic): void
+    {
+        (new RoomServiceClient(
+            self::apiUrl((string) config('livekit.host')),
+            config('livekit.api_key'),
+            config('livekit.api_secret'),
+        ))->sendData($room, $data, 0 /* DataPacket.Kind RELIABLE */, [], $topic);
+    }
+
+    /**
      * The server API is plain HTTP(S) at the same host the browsers reach over WebSocket:
      * wss://lk.example.com → https://lk.example.com.
      */
