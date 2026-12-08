@@ -12,4 +12,18 @@ return [
     // counts only where a station reported them connected. Earlier time keeps the old rules.
     // Empty: never.
     'verify_from' => env('SCREENS_VERIFY_FROM', '2026-12-08 05:00:00'),
+
+    // Drive-thru permission (pizzasys, held globally, no role). Its holders, and only they, get
+    // the Drive Thru. On the other stations they get timed visits (ScreenVisitController): their
+    // own LiveKit identity, so they never kick a manager or each other, cut off at the deadline.
+    // Super admins hold every permission but keep the untimed Screens.
+    'drive_thru_permission' => 'drive thru',
+
+    // A visit lasts this long, in minutes.
+    'visit_minutes' => (int) env('SCREENS_VISIT_MINUTES', 10),
+    // Each extension adds this many minutes to the deadline.
+    'visit_extend_minutes' => (int) env('SCREENS_VISIT_EXTEND_MINUTES', 5),
+    // An extension is allowed only in the last this-many seconds before the deadline, so it
+    // can't be pressed ahead of time to stack up: one per period, as each one runs out.
+    'visit_extend_window_seconds' => (int) env('SCREENS_VISIT_EXTEND_WINDOW_SECONDS', 60),
 ];

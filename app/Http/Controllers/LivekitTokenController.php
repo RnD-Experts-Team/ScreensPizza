@@ -1,54 +1,25 @@
 <?php
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\MintsLivekitTokens;
 use App\Models\LivekitIssuedToken;
 use App\Models\Store;
 use App\Models\Station;
 use Agence104\LiveKit\AccessToken;
 use Agence104\LiveKit\AccessTokenOptions;
 use Agence104\LiveKit\VideoGrant;
-use Carbon\Carbon;
+use App\Support\DriveThruAccess;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 
 class LivekitTokenController extends Controller
 {
+    use MintsLivekitTokens;
+
     protected function resolveStoreId(string $storeNumber): int
     {
         $store = Store::where('store_number', $storeNumber)->firstOrFail(['id']);
         return (int) $store->id;
-    }
-
-    protected function storeIssuedToken(
-        string $scope,
-        string $identity,
-        ?string $room,
-        string $jwt,
-        int $ttlSeconds,
-        array $metadata = []
-    ): void {
-        // Two tokens for the same identity and room minted in the same second are the same
-        // JWT (a station rejoining at once): one registry row, not a unique-key error.
-        LivekitIssuedToken::updateOrCreate(['token_hash' => hash('sha256', $jwt)], [
-            'scope' => $scope,
-            'identity' => $identity,
-            'room' => $room,
-            'issued_at' => now(),
-            'expires_at' => Carbon::now()->addSeconds($ttlSeconds),
-            'metadata' => $metadata,
-        ]);
-    }
-
-    protected function stationMediaPayload(Station $station): array
-    {
-        $station->loadMissing('media');
-
-        return $station->media
-            ->map(function ($media) {
-                return $media->toArray();
-            })
-            ->values()
-            ->all();
     }
 
     public function index(Request $request)
@@ -326,22 +297,27 @@ class LivekitTokenController extends Controller
         ];
     }
 
-    // Supervisor token for all rooms in a store, optionally filtered by ?stations=1,2,3
+    // Supervisor token for all rooms in a store, optionally filtered by ?stations=1,2,3.
+    // Never the Drive Thru: only holders of the drive-thru permission get it, from
+    // ScreenVisitController::driveThru. Holders of that permission (super admins aside) see the
+    // other stations through timed visits only, so they are sent there.
     public function supervisor(Request $request, string $StoreId)
     {
+        if (DriveThruAccess::mustVisit($request)) {
+            return response()->json([
+                'error' => 'visit_required',
+                'message' => 'Your access to the stations is timed. Join them as a visit.',
+            ], 403);
+        }
+
         $storeId = $this->resolveStoreId($StoreId);
 
-        $query = Station::where('store_id', $storeId)->with('media');
+        $query = Station::where('store_id', $storeId)
+            ->where('type', '!=', Station::TYPE_DRIVE_THROUGH)
+            ->with('media');
 
         if ($request->filled('stations')) {
-            $stationIds = collect((array) $request->query('stations'))
-                ->flatMap(fn ($value) => explode(',', (string) $value))
-                ->map(fn ($value) => trim($value))
-                ->filter(fn ($value) => $value !== '')
-                ->unique()
-                ->values();
-
-            $query->whereIn('id', $stationIds);
+            $query->whereIn('id', self::stationIdsFrom($request));
         }
 
         $stations = $query->get();
@@ -349,7 +325,6 @@ class LivekitTokenController extends Controller
         $rooms = $stations->pluck('room_name')->values();
 
         $identity = 'supervisor:' . $storeId;
-        $storeNumber = $StoreId;
         $ttl = 4 * 60 * 60;
 
         // Room admin is room-scoped in LiveKit, so mint one admin token per room.
@@ -357,64 +332,9 @@ class LivekitTokenController extends Controller
         // the store's managers): the station reports what it showed and played to THIS user.
         $attributes = ['user_id' => (string) $request->attributes->get('authz_user_id')];
 
-        $tokens = $stations->map(function (Station $station) use ($identity, $ttl, $storeId, $storeNumber, $attributes) {
-            $room = $station->room_name;
-            $isDriveThrough = $station->isDriveThrough();
-
-            $grant = (new VideoGrant())
-                ->setRoomJoin(true)
-                ->setRoomName($room)
-                ->setRoomAdmin(true)
-                ->setRoomList(true)
-                ->setRoomRecord(true)
-                ->setIngressAdmin(true)
-                ->setCanPublish(true)
-                ->setCanSubscribe(true)
-                ->setCanPublishData(true)
-                ->setCanUpdateOwnMetadata(true)
-                ->setCanSubscribeMetrics(true);
-
-            if ($isDriveThrough) {
-                // Drive Through: authenticated staff share voice only, never camera.
-                $grant->setCanPublishSources(['microphone']);
-            }
-
-            $token = (new AccessToken(
-                config('livekit.api_key'),
-                config('livekit.api_secret')
-            ))
-                ->init(
-                    (new AccessTokenOptions())
-                        ->setIdentity($identity)
-                        ->setTtl($ttl)
-                        ->setAttributes($attributes)
-                )
-                ->setGrant($grant)
-                ->toJwt();
-
-            $this->storeIssuedToken('supervisor', $identity, $room, $token, $ttl, [
-                'store_id' => $storeId,
-                'store_number' => $storeNumber,
-                'room_admin' => true,
-                'room_join' => true,
-                'room_list' => true,
-                'room_record' => true,
-                'ingress_admin' => true,
-                'can_subscribe' => true,
-                'can_publish' => true,
-                'can_publish_data' => true,
-                'can_update_own_metadata' => true,
-                'can_subscribe_metrics' => true,
-                'can_publish_camera' => !$isDriveThrough,
-            ]);
-
-            return [
-                'room' => $room,
-                'token' => $token,
-                'media' => $this->stationMediaPayload($station),
-                'can_publish_camera' => !$isDriveThrough,
-            ];
-        })->values();
+        $tokens = $stations
+            ->map(fn (Station $station) => $this->supervisorRoomEntry($station, $identity, $ttl, $attributes, 'supervisor', $StoreId))
+            ->values();
 
         return response()->json([
             'server_url' => config('livekit.host'),
@@ -423,26 +343,33 @@ class LivekitTokenController extends Controller
             'identity' => $identity,
             'rooms' => $rooms,
             'tokens' => $tokens,
-            'permissions' => [
-                'room_admin' => true,
-                'room_join' => true,
-                'room_list' => true,
-                'room_record' => true,
-                'ingress_admin' => true,
-                'can_subscribe' => true,
-                'can_publish' => true,
-                'can_publish_data' => true,
-                'can_update_own_metadata' => true,
-                'can_subscribe_metrics' => true,
-            ],
+            'permissions' => $this->supervisorPermissions(),
         ]);
+    }
+
+    /**
+     * ?stations=1,2 / ?stations[]=1&stations[]=2 → [1, 2].
+     *
+     * @return array<int, string>
+     */
+    public static function stationIdsFrom(Request $request): array
+    {
+        return collect((array) $request->query('stations'))
+            ->flatMap(fn ($value) => explode(',', (string) $value))
+            ->map(fn ($value) => trim($value))
+            ->filter(fn ($value) => $value !== '')
+            ->unique()
+            ->values()
+            ->all();
     }
 
     public function observer(string $StoreId)
     {
         $storeId = $this->resolveStoreId($StoreId);
 
+        // Never the Drive Thru: it belongs to holders of the drive-thru permission.
         $stations = Station::where('store_id', $storeId)
+            ->where('type', '!=', Station::TYPE_DRIVE_THROUGH)
             ->with('media')
             ->get();
 
