@@ -6,6 +6,7 @@ use App\Http\Controllers\StoreController;
 use App\Http\Controllers\LivekitAdminController;
 use App\Http\Controllers\LivekitParticipantController;
 use App\Http\Controllers\LivekitTokenController;
+use App\Http\Controllers\MediaLibraryController;
 use App\Http\Controllers\StationMediaController;
 use App\Http\Controllers\ScreenUsageController;
 use App\Http\Controllers\ScreenUsageReportController;
@@ -59,6 +60,18 @@ Route::middleware(['throttle:api', 'auth.token.store'])->group(function () {
     Route::get('/station-links', [StationLinkController::class, 'index']);
     Route::post('/station-links/{station}', [StationLinkController::class, 'rotate'])->whereNumber('station');
     Route::post('/station-links/{station}/reset-device', [StationLinkController::class, 'resetDevice'])->whereNumber('station');
+});
+
+// The media library across stores (`screens media`, checked by pizzasys at every store named:
+// `stores` in the query or body, `store` on a chunk). One upload is copied to each chosen store
+// by the server itself (MediaLibraryController, MediaBroadcaster).
+Route::prefix('media-library')->middleware(['throttle:api', 'auth.token.store'])->group(function () {
+    Route::get('/', [MediaLibraryController::class, 'index']);
+    Route::post('/uploads', [MediaLibraryController::class, 'initUpload'])->middleware('throttle:api-upload');
+    Route::post('/uploads/{upload}/chunks/{chunkIndex}', [MediaLibraryController::class, 'uploadChunk'])->whereUuid('upload')->whereNumber('chunkIndex')->withoutMiddleware('throttle:api')->middleware('throttle:api-upload-chunk');
+    Route::post('/uploads/{upload}/complete', [MediaLibraryController::class, 'completeUpload'])->whereUuid('upload')->middleware('throttle:api-upload');
+    Route::post('/media/primary', [MediaLibraryController::class, 'setPrimary']);
+    Route::delete('/media', [MediaLibraryController::class, 'destroy']);
 });
 
 Route::prefix('{storeId}')->middleware(['throttle:api', 'auth.token.store'])

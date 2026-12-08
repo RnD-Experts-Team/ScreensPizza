@@ -273,8 +273,7 @@ class StationMediaController extends Controller
             ->get();
 
         foreach ($mediaItems as $media) {
-            Storage::disk($media->storage_disk)->delete($media->path);
-            $media->delete();
+            $media->deleteWithFile();
         }
 
         return response()->json([
