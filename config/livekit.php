@@ -16,8 +16,10 @@ return [
     // Fact-based monitoring (UTC): from this moment on, present and talking are taken away only
     // where a station proved a fault (its page hidden, the manager's video or voice not arriving,
     // its speaker silent), never for a missing report. Earlier time keeps the rules above.
-    // The default is the deploy of that change, 2026-12-09 18:00 UTC. Empty: never.
-    'facts_from' => env('SCREENS_FACTS_FROM', '2026-12-09 18:00:00'),
+    // The default is the start of 2026-12-09 in the stores' clock (00:00 New York), so the whole
+    // day of the switch counts with these rules; a station still on the old page takes nothing away
+    // (no facts that day), so time before the new pages arrive is safe. Empty: never.
+    'facts_from' => env('SCREENS_FACTS_FROM', '2026-12-09 05:00:00'),
 
     // The lowest speaker volume (percent) a station counts as audible. Decided at the station
     // (b-dashboard MIN_AUDIBLE_LEVEL, the kit's endpoint level); kept here for docs and tests.
