@@ -399,7 +399,7 @@ class ScreenUsageReport
      * @param  array<int>  $storeIds
      * @return array<int, list<array{0:int,1:int}>>  station id => merged day intervals
      */
-    private function reportingDays(array $storeIds, int $fromTs, int $toTs): array
+    public function reportingDays(array $storeIds, int $fromTs, int $toTs): array
     {
         if (self::factsFrom() === null || $toTs <= self::factsFrom()) {
             return [];

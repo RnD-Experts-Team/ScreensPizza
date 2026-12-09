@@ -334,4 +334,31 @@ class FactBasedReportTest extends TestCase
             ->assertOk()->json();
         $this->assertSame(Carbon::parse('2026-12-01 00:00:00', 'UTC')->getTimestampMs(), $mine['facts_from']);
     }
+
+    public function test_the_live_view_gets_the_days_each_station_reported_facts(): void
+    {
+        // The station in the main tile ran the new page that day (another manager's video
+        // arrived there); BOH is online for her too but never reported a fact.
+        User::factory()->create(['id' => 43, 'name' => 'Omar Manager']);
+        ScreenUsageSegment::create([
+            'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 43, 'user_name' => 'Omar Manager',
+            'kind' => 'st_video', 'state' => 'receiving', 'surface' => 'station', 'talking_seconds' => 0,
+            'started_at' => Carbon::parse('2026-12-02 13:00:00', 'UTC'), 'ended_at' => Carbon::parse('2026-12-02 13:05:00', 'UTC'),
+        ]);
+        $this->manager(0);
+        $this->saw('st_online', null, 0, 60);
+        $this->saw('st_online', null, 0, 60, $this->other);
+
+        $days = $this->getJson('/api/usage/mine?'.http_build_query(['from' => '2026-12-02T00:00:00Z', 'to' => '2026-12-03T00:00:00Z']), $this->headers())
+            ->assertOk()->json('reporting_days');
+
+        // The whole day in the stores' clock (New York, UTC-5 in December), in ms.
+        $this->assertSame([(string) $this->station->id => [[
+            Carbon::parse('2026-12-02 05:00:00', 'UTC')->getTimestampMs(),
+            Carbon::parse('2026-12-03 05:00:00', 'UTC')->getTimestampMs(),
+        ]]], $days);
+
+        // With nothing in the answer it is an empty object, not a list.
+        $this->assertStringContainsString('"reporting_days":{}', $this->getJson('/api/usage/mine?'.http_build_query(['from' => '2026-11-01T00:00:00Z', 'to' => '2026-11-02T00:00:00Z']), $this->headers())->getContent());
+    }
 }

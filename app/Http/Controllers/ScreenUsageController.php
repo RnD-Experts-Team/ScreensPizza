@@ -145,8 +145,10 @@ class ScreenUsageController extends Controller
      * `now` (server clock, ms) lets the browser line its unsent segments up
      * with the saved ones the same way the clock-skew fix in store() does.
      * `verify_from` and `facts_from` (ms or null) and the shift rules come from the report.
+     * `reporting_days` (station id => [start, end) ms) are the days each station in the answer
+     * reported facts (ScreenUsageReport::reportingDays()): elsewhere its st_online proves nothing.
      */
-    public function mine(Request $request)
+    public function mine(Request $request, ScreenUsageReport $report)
     {
         $data = $request->validate([
             'from' => 'required|date',
@@ -163,7 +165,13 @@ class ScreenUsageController extends Controller
         $verifyFrom = ScreenUsageReport::verifyFrom();
         $factsFrom = ScreenUsageReport::factsFrom();
         // The LiveKit room of every station in the answer: the browser's own unsent segments name the room.
-        $rooms = Station::whereIn('id', $segments->pluck('station_id')->filter()->unique()->values())->pluck('room_name', 'id');
+        $stationIds = $segments->pluck('station_id')->filter()->unique()->values();
+        $rooms = Station::whereIn('id', $stationIds)->pluck('room_name', 'id');
+        $reporting = $stationIds->isEmpty() ? [] : array_intersect_key(
+            $report->reportingDays(Station::whereIn('id', $stationIds)->distinct()->pluck('store_id')->all(),
+                Carbon::parse($data['from'])->getTimestamp(), Carbon::parse($data['to'])->getTimestamp()),
+            $stationIds->flip()->all(),
+        );
 
         return response()->json([
             'now' => now()->getTimestampMs(),
@@ -172,6 +180,7 @@ class ScreenUsageController extends Controller
             'shift_gap_seconds' => ScreenUsageReport::SHIFT_GAP,
             'shift_max_seconds' => ScreenUsageReport::SHIFT_MAX,
             'rooms' => (object) $rooms->all(),
+            'reporting_days' => (object) array_map(fn (array $days) => array_map(fn (array $d) => [$d[0] * 1000, $d[1] * 1000], $days), $reporting),
             'segments' => $segments->map(fn ($s) => [
                 'id' => $s->id,
                 'station_id' => $s->station_id,
