@@ -119,11 +119,14 @@ class StationLinkController extends Controller
 
     /**
      * The station page reports what it saw, in batches: who was connected (`manager`, its state
-     * is the user id the manager's LiveKit token carries) and its own states (`display`,
-     * `audio`, `camera`, `mic`). Open segments are re-sent with a later ended_at.
+     * is the user id the manager's LiveKit token carries), what it measured of each manager
+     * (`talk`: their voice arriving at speaking level, `video`: their camera arriving and moving;
+     * the state is the user id too) and its own states (`display`, `audio`, `camera`, `mic`).
+     * Open segments are re-sent with a later ended_at.
      *
      * Rows go into screen_usage_segments on the `station` surface, each with the user_id of the
-     * manager connected at that time: a `manager` segment becomes an `st_online` row, and every
+     * manager connected at that time: a `manager` segment becomes an `st_online` row, `talk` and
+     * `video` become that manager's `st_talk` (speaking) and `st_video` (receiving) rows, and every
      * state segment is cut by the managers connected during it, one `st_*` row per manager
      * (its id is derived from the two segment ids, so a re-send extends the same row). Time with
      * no manager connected has no user and is not stored.
@@ -139,7 +142,7 @@ class StationLinkController extends Controller
             'sent_at' => 'nullable|date',
             'segments' => 'required|array|min:1|max:500',
             'segments.*.id' => 'required|ulid',
-            'segments.*.kind' => ['required', Rule::in(['manager', 'online', 'display', 'audio', 'camera', 'mic'])],
+            'segments.*.kind' => ['required', Rule::in(['manager', 'talk', 'video', 'online', 'display', 'audio', 'camera', 'mic'])],
             'segments.*.state' => 'nullable|string|max:16',
             'segments.*.started_at' => 'required|date',
             'segments.*.ended_at' => 'required|date',
@@ -156,8 +159,10 @@ class StationLinkController extends Controller
         $oldest = $now->copy()->subDays(self::MAX_AGE_DAYS)->getTimestamp();
         $latest = $now->copy()->addMinute()->getTimestamp();
 
-        // [id => [user id, from, to]] and [[id, kind, state, from, to]], in server-time seconds.
+        // [id => [user id, from, to]], [id => [user id, kind, state, from, to]] and
+        // [[id, kind, state, from, to]], in server-time seconds.
         $managers = [];
+        $measured = [];
         $states = [];
         foreach ($data['segments'] as $segment) {
             $a = Carbon::parse($segment['started_at'])->getTimestamp() + $skew;
@@ -172,6 +177,11 @@ class StationLinkController extends Controller
             if ($segment['kind'] === 'manager') {
                 if ($state !== null && ctype_digit($state)) {
                     $managers[$id] = [(int) $state, $a, $b];
+                }
+            } elseif ($segment['kind'] === 'talk' || $segment['kind'] === 'video') {
+                // Per manager like `manager`: the state names whose voice / camera it is.
+                if ($state !== null && ctype_digit($state)) {
+                    $measured[$id] = [(int) $state, $kind, ScreenUsageSegment::STATION_KINDS[$kind][0], $a, $b];
                 }
             } elseif ($kind !== 'st_online' && in_array($state, ScreenUsageSegment::STATION_KINDS[$kind], true)) {
                 $states[] = [$id, $kind, $state, $a, $b];
@@ -197,7 +207,7 @@ class StationLinkController extends Controller
         }
 
         // user_id is tied to the users table: a manager not replicated here yet is skipped.
-        $names = User::whereIn('id', array_unique(array_column($managers, 0)))->pluck('name', 'id');
+        $names = User::whereIn('id', array_unique(array_merge(array_column($managers, 0), array_column($measured, 0))))->pluck('name', 'id');
 
         $rows = [];
         $row = fn (string $id, int $userId, string $kind, ?string $state, int $a, int $b) => [
@@ -227,6 +237,11 @@ class StationLinkController extends Controller
                     $id = substr(hash('sha256', $stateId.'|'.$managerId), 0, 26);
                     $rows[$id] = $row($id, $userId, $kind, $state, max($a, $from), min($b, $to));
                 }
+            }
+        }
+        foreach ($measured as $id => [$userId, $kind, $state, $a, $b]) {
+            if (isset($names[$userId])) {
+                $rows[$id] = $row($id, $userId, $kind, $state, $a, $b);
             }
         }
 

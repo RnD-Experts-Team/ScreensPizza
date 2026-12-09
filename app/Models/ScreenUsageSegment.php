@@ -38,6 +38,8 @@ class ScreenUsageSegment extends Model
      * st_display (its page really on screen, or not), st_audio (its speaker really audible in
      * the room, or not), st_camera (its camera), st_mic (only trouble is recorded). Camera and
      * mic `off`: switched off from the dashboard by a manager (who: screen_control_events).
+     * st_talk (the manager's voice arriving at the station at speaking level) and st_video (the
+     * manager's camera arriving and moving there) are measured per manager, like st_online.
      */
     public const STATION_KINDS = [
         'st_online' => [null],
@@ -45,6 +47,8 @@ class ScreenUsageSegment extends Model
         'st_audio' => ['heard', 'silent'],
         'st_camera' => ['ok', 'covered', 'missing', 'off'],
         'st_mic' => ['missing', 'dead', 'off'],
+        'st_talk' => ['speaking'],
+        'st_video' => ['receiving'],
     ];
 
     protected $fillable = [

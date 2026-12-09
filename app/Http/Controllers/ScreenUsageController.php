@@ -144,7 +144,7 @@ class ScreenUsageController extends Controller
      *
      * `now` (server clock, ms) lets the browser line its unsent segments up
      * with the saved ones the same way the clock-skew fix in store() does.
-     * `verify_from` (ms or null) and the shift rules come from the report.
+     * `verify_from` and `facts_from` (ms or null) and the shift rules come from the report.
      */
     public function mine(Request $request)
     {
@@ -161,12 +161,14 @@ class ScreenUsageController extends Controller
             ->get(['id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds']);
 
         $verifyFrom = ScreenUsageReport::verifyFrom();
+        $factsFrom = ScreenUsageReport::factsFrom();
         // The LiveKit room of every station in the answer: the browser's own unsent segments name the room.
         $rooms = Station::whereIn('id', $segments->pluck('station_id')->filter()->unique()->values())->pluck('room_name', 'id');
 
         return response()->json([
             'now' => now()->getTimestampMs(),
             'verify_from' => $verifyFrom === null ? null : $verifyFrom * 1000,
+            'facts_from' => $factsFrom === null ? null : $factsFrom * 1000,
             'shift_gap_seconds' => ScreenUsageReport::SHIFT_GAP,
             'shift_max_seconds' => ScreenUsageReport::SHIFT_MAX,
             'rooms' => (object) $rooms->all(),

@@ -48,6 +48,12 @@ class Station extends Model
         return $this->belongsTo(Store::class);
     }
 
+    /** The StationKiosk kit's last heartbeat. */
+    public function kit()
+    {
+        return $this->hasOne(StationKit::class);
+    }
+
     public function media()
     {
         return $this->hasMany(StationMedia::class)
