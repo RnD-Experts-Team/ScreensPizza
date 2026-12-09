@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\KioskController;
 use App\Http\Controllers\StationController;
 use App\Http\Controllers\StationLinkController;
 use App\Http\Controllers\StoreController;
@@ -61,6 +62,15 @@ Route::middleware(['throttle:api', 'auth.token.store'])->group(function () {
     Route::post('/station-links/{station}', [StationLinkController::class, 'rotate'])->whereNumber('station');
     Route::post('/station-links/{station}/reset-device', [StationLinkController::class, 'resetDevice'])->whereNumber('station');
 });
+
+// The StationKiosk kit on the station PCs. The release and its installer are public (the PC
+// checks them against the sha256 and signature); the heartbeat takes the station's link key.
+// HQ only (unscoped pizzasys rule): every station's kit. Ahead of `{storeId}`, whose
+// /{storeId}/stations would otherwise take /kiosk/stations.
+Route::get('/kiosk/release', [KioskController::class, 'release'])->middleware('throttle:kiosk-release');
+Route::get('/kiosk/release/installer', [KioskController::class, 'installer'])->middleware('throttle:kiosk-release');
+Route::post('/kiosk/heartbeat', [KioskController::class, 'heartbeat'])->middleware('throttle:kiosk-heartbeat');
+Route::get('/kiosk/stations', [KioskController::class, 'stations'])->middleware(['throttle:api', 'auth.token.store']);
 
 // The media library across stores (`screens media`, checked by pizzasys at every store named:
 // `stores` in the query or body, `store` on a chunk). One upload is copied to each chosen store

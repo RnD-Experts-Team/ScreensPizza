@@ -13,6 +13,18 @@ return [
     // Empty: never.
     'verify_from' => env('SCREENS_VERIFY_FROM', '2026-12-08 05:00:00'),
 
+    // Fact-based monitoring (UTC): from this moment on, present and talking are taken away only
+    // where a station proved a fault (its page hidden, the manager's video or voice not arriving,
+    // its speaker silent), never for a missing report. Earlier time keeps the rules above.
+    // The default is the start of 2026-12-09 in the stores' clock (00:00 New York), so the whole
+    // day of the switch counts with these rules; a station still on the old page takes nothing away
+    // (no facts that day), so time before the new pages arrive is safe. Empty: never.
+    'facts_from' => env('SCREENS_FACTS_FROM', '2026-12-09 05:00:00'),
+
+    // The lowest speaker volume (percent) a station counts as audible. Decided at the station
+    // (b-dashboard MIN_AUDIBLE_LEVEL, the kit's endpoint level); kept here for docs and tests.
+    'min_volume' => (int) env('SCREENS_MIN_VOLUME', 30),
+
     // Drive-thru permission (pizzasys, held globally, no role). Its holders, and only they, get
     // the Drive Thru. On the other stations they get timed visits (ScreenVisitController): their
     // own LiveKit identity, so they never kick a manager or each other, cut off at the deadline.
