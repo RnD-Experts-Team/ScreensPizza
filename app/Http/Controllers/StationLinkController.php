@@ -26,6 +26,19 @@ use Illuminate\Validation\Rule;
  */
 class StationLinkController extends Controller
 {
+    /**
+     * Below this, a gap between the client's `sent_at` and the moment the request arrived is
+     * network or server delay, not a wrong clock: a slow request (a queued worker, the Next
+     * proxy, a slow link) must never shift good timestamps. Wrong PC clocks are off by minutes or hours.
+     */
+    private const SKEW_MIN_SECONDS = 60;
+
+    /** When the request reached PHP (public/index.php), before middleware, auth calls and DB queries. */
+    private static function receivedAt(): Carbon
+    {
+        return defined('LARAVEL_START') ? Carbon::createFromTimestampMs((int) round(LARAVEL_START * 1000)) : now();
+    }
+
     /** A row ending longer ago than this is not accepted: nothing is back-filled. */
     public const MAX_AGE_DAYS = 7;
 
@@ -154,8 +167,8 @@ class StationLinkController extends Controller
         }
 
         $now = now();
-        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds($now, false) : 0;
-        $skew = abs($skew) > 5 ? (int) round($skew) : 0;
+        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false) : 0;
+        $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
         $oldest = $now->copy()->subDays(self::MAX_AGE_DAYS)->getTimestamp();
         $latest = $now->copy()->addMinute()->getTimestamp();
 

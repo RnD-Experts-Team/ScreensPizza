@@ -123,6 +123,21 @@ class ScreenUsageTest extends TestCase
         $this->assertEqualsWithDelta(now()->subMinutes(10)->timestamp, $row->started_at->timestamp, 3);
     }
 
+    public function test_a_slow_request_is_not_taken_for_a_wrong_clock(): void
+    {
+        // Sent 30 s before the server handled it (a queued or slow request): the timestamps stay as sent.
+        $sent = now()->subSeconds(30);
+        $this->withToken('user-token')->postJson('/api/1001/usage/segments', [
+            'sent_at' => $sent->toIso8601String(),
+            'segments' => [$this->segment([
+                'started_at' => $sent->copy()->subMinutes(10)->toIso8601String(),
+                'ended_at' => $sent->toIso8601String(),
+            ])],
+        ])->assertNoContent();
+
+        $this->assertEqualsWithDelta($sent->timestamp, ScreenUsageSegment::sole()->ended_at->timestamp, 1);
+    }
+
     public function test_accepts_the_no_face_camera_state(): void
     {
         $this->report([$this->segment(['state' => 'no_face'])])->assertNoContent();

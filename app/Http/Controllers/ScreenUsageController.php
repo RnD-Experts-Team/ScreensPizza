@@ -12,6 +12,19 @@ use Illuminate\Validation\Rule;
 
 class ScreenUsageController extends Controller
 {
+    /**
+     * Below this, a gap between the client's `sent_at` and the moment the request arrived is
+     * network or server delay, not a wrong clock: a slow request (a queued worker, the Next
+     * proxy, a slow link) must never shift good timestamps. Wrong PC clocks are off by minutes or hours.
+     */
+    private const SKEW_MIN_SECONDS = 60;
+
+    /** When the request reached PHP (public/index.php), before middleware, auth calls and DB queries. */
+    private static function receivedAt(): Carbon
+    {
+        return defined('LARAVEL_START') ? Carbon::createFromTimestampMs((int) round(LARAVEL_START * 1000)) : now();
+    }
+
     protected function resolveStoreId(string $storeNumber): int
     {
         $store = Store::where('store_number', $storeNumber)->firstOrFail(['id']);
@@ -55,9 +68,9 @@ class ScreenUsageController extends Controller
         $userId = (int) $request->attributes->get('authz_user_id');
         $userName = $request->attributes->get('authz_user_name');
 
-        // Seconds to add to the client's timestamps; a few seconds of network delay are not skew.
-        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds($now, false) : 0;
-        $skew = abs($skew) > 5 ? (int) round($skew) : 0;
+        // Seconds to add to the client's timestamps (a PC with a wrong clock), measured from arrival.
+        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false) : 0;
+        $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
 
         // A bad row (station deleted meanwhile, clock skew) is skipped, not
         // fatal: failing the batch would make the browser resend it forever.
