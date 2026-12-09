@@ -12,6 +12,19 @@ use Illuminate\Validation\Rule;
 
 class ScreenUsageController extends Controller
 {
+    /**
+     * Below this, a gap between the client's `sent_at` and the moment the request arrived is
+     * network or server delay, not a wrong clock: a slow request (a queued worker, the Next
+     * proxy, a slow link) must never shift good timestamps. Wrong PC clocks are off by minutes or hours.
+     */
+    private const SKEW_MIN_SECONDS = 60;
+
+    /** When the request reached PHP (public/index.php), before middleware, auth calls and DB queries. */
+    private static function receivedAt(): Carbon
+    {
+        return defined('LARAVEL_START') ? Carbon::createFromTimestampMs((int) round(LARAVEL_START * 1000)) : now();
+    }
+
     protected function resolveStoreId(string $storeNumber): int
     {
         $store = Store::where('store_number', $storeNumber)->firstOrFail(['id']);
@@ -55,9 +68,9 @@ class ScreenUsageController extends Controller
         $userId = (int) $request->attributes->get('authz_user_id');
         $userName = $request->attributes->get('authz_user_name');
 
-        // Seconds to add to the client's timestamps; a few seconds of network delay are not skew.
-        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds($now, false) : 0;
-        $skew = abs($skew) > 5 ? (int) round($skew) : 0;
+        // Seconds to add to the client's timestamps (a PC with a wrong clock), measured from arrival.
+        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false) : 0;
+        $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
 
         // A bad row (station deleted meanwhile, clock skew) is skipped, not
         // fatal: failing the batch would make the browser resend it forever.
@@ -144,9 +157,11 @@ class ScreenUsageController extends Controller
      *
      * `now` (server clock, ms) lets the browser line its unsent segments up
      * with the saved ones the same way the clock-skew fix in store() does.
-     * `verify_from` (ms or null) and the shift rules come from the report.
+     * `verify_from` and `facts_from` (ms or null) and the shift rules come from the report.
+     * `reporting_days` (station id => [start, end) ms) are the days each station in the answer
+     * reported facts (ScreenUsageReport::reportingDays()): elsewhere its st_online proves nothing.
      */
-    public function mine(Request $request)
+    public function mine(Request $request, ScreenUsageReport $report)
     {
         $data = $request->validate([
             'from' => 'required|date',
@@ -161,15 +176,24 @@ class ScreenUsageController extends Controller
             ->get(['id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds']);
 
         $verifyFrom = ScreenUsageReport::verifyFrom();
+        $factsFrom = ScreenUsageReport::factsFrom();
         // The LiveKit room of every station in the answer: the browser's own unsent segments name the room.
-        $rooms = Station::whereIn('id', $segments->pluck('station_id')->filter()->unique()->values())->pluck('room_name', 'id');
+        $stationIds = $segments->pluck('station_id')->filter()->unique()->values();
+        $rooms = Station::whereIn('id', $stationIds)->pluck('room_name', 'id');
+        $reporting = $stationIds->isEmpty() ? [] : array_intersect_key(
+            $report->reportingDays(Station::whereIn('id', $stationIds)->distinct()->pluck('store_id')->all(),
+                Carbon::parse($data['from'])->getTimestamp(), Carbon::parse($data['to'])->getTimestamp()),
+            $stationIds->flip()->all(),
+        );
 
         return response()->json([
             'now' => now()->getTimestampMs(),
             'verify_from' => $verifyFrom === null ? null : $verifyFrom * 1000,
+            'facts_from' => $factsFrom === null ? null : $factsFrom * 1000,
             'shift_gap_seconds' => ScreenUsageReport::SHIFT_GAP,
             'shift_max_seconds' => ScreenUsageReport::SHIFT_MAX,
             'rooms' => (object) $rooms->all(),
+            'reporting_days' => (object) array_map(fn (array $days) => array_map(fn (array $d) => [$d[0] * 1000, $d[1] * 1000], $days), $reporting),
             'segments' => $segments->map(fn ($s) => [
                 'id' => $s->id,
                 'station_id' => $s->station_id,

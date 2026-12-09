@@ -112,6 +112,21 @@ class AppServiceProvider extends ServiceProvider
             Limit::perMinute(60)->by('witness:'.hash('sha256', (string) $request->input('key'))),
         ]);
 
+        // The kit release and its installer, public: each station's updater asks hourly and at
+        // boot, and a MeshCentral install line fetches the installer. Per IP, as a store's PCs
+        // share one address.
+        RateLimiter::for('kiosk-release', fn (Request $request) => [
+            Limit::perMinute(60)->by('kiosk:ip:'.$request->ip()),
+        ]);
+
+        // The kit heartbeat: every station's watchdog once a minute (about 150 stations). Per
+        // link, a few times its pace; and a ceiling per IP about 8 times the whole fleet's, in case
+        // every kit reaches us through one address, which still stops a flood of made-up keys.
+        RateLimiter::for('kiosk-heartbeat', fn (Request $request) => [
+            Limit::perMinute(6)->by('kit:'.hash('sha256', (string) $request->input('key'))),
+            Limit::perMinute(1200)->by('kit:ip:'.$request->ip()),
+        ]);
+
         // auth.secret.key routes (the Excel export): per secret and IP, as in LC_PIZZA_DATA.
         // The secret is read the way CheckSecretKeyMiddleware reads it, and only its hash is kept.
         RateLimiter::for('service-secret', function (Request $request) {

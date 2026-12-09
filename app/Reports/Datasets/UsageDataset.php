@@ -45,6 +45,8 @@ class UsageDataset extends ReportDataset
         'st_audio' => 'Station: speaker',
         'st_camera' => 'Station: camera',
         'st_mic' => 'Station: microphone',
+        'st_talk' => 'Station: manager voice arriving',
+        'st_video' => 'Station: manager video arriving',
     ];
 
     private const STATE_LABELS = [
@@ -62,6 +64,8 @@ class UsageDataset extends ReportDataset
         'silent' => 'Station speaker silent',
         'ok' => 'Station camera fine',
         'missing' => 'Unplugged',
+        'speaking' => 'Manager voice arriving at speaking level',
+        'receiving' => 'Manager video arriving at the station',
     ];
 
     private const STATION_TYPE_LABELS = [
