@@ -7,26 +7,38 @@ Local keyboard, mouse and touch stop working. MeshCentral stays the only way to 
 the PowerShell parser. The embedded C# has never been compiled. Do the pilot steps below before any rollout.
 
 Placeholders used in this file: `<mesh-server>`, `<hq-admin>`, `<password>`, `<group-id>`, `<device-id>`,
-`<user-id>`, `<dashboard-host>`, `<key>`.
+`<user-id>`, `<dashboard-host>`, `<key>`, `<screens-api-host>` (the ScreensPizza server, the one that serves `/api/...`).
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `Install-StationKiosk.ps1` | Run once per PC as SYSTEM or admin. Idempotent. Supports `-WhatIf`. |
+| `Install-StationKiosk.ps1` | Run once per PC as SYSTEM or admin. Idempotent. Supports `-WhatIf`. Holds `$KIT_VERSION`. |
 | `Uninstall-StationKiosk.ps1` | Reverses the install from `state.json`. `-InputOnly` gives local input back and keeps the kiosk. |
 | `Test-StationKiosk.ps1` | Read-only health check. Prints PASS / FAIL / WARN. Exit code is the number of FAIL items. |
+| `Sign-KioskRelease.ps1` | HQ only. Publishes the current installer as the signed release the stations update to. |
+| `releases/` | Written by `Sign-KioskRelease.ps1`: `Install-StationKiosk.ps1` (the released bytes) and `current.json` (`version`, `sha256`, `signature`). ScreensPizza serves them. Never edit by hand. |
 
 On the station everything lives in `C:\ProgramData\StationKiosk\`:
-`install.log`, `state.json` (restore record, admins only), `kiosk.json` (URL and browser arguments),
-`Watchdog.ps1`, `StationKioskTick.exe` (compiled on the PC from C# inside the installer), `MeshGuard.ps1`, `status\`.
+`install.log`, `state.json` (restore record and saved settings, admins only), `kiosk.json` (URL, browser arguments, kit version, API base),
+`Watchdog.ps1`, `StationKioskTick.exe` (compiled on the PC from C# inside the installer), `MeshGuard.ps1`, `Updater.ps1`,
+`Install-StationKiosk.ps1` (a copy of the installed kit), `updater-state.json` (admins only), `previous\` and `staging\` (updater), `status\`.
+
+`status\` holds what the kit reports: `volume.json`, `watchdog.log`, `watchdog-restarts.json`, `page.json` (last report of the
+station page), `heartbeat.json` (last heartbeat sent), `updater.json` and `updater.log`.
 
 ## What the installer does
 
 Parameters: `-StationUrl` (https; required on the first install, optional on later runs: the saved URL is reused),
+`-ApiBase` (https address of ScreensPizza, `https://<screens-api-host>`; required the first time this kit version is installed on a PC, reused after that),
 `-Browser Edge|Chrome` (default Edge), `-Volume` (speaker, default 100), `-MicVolume` (microphone, default: left alone),
 `-KioskUser` (default `station`), `-MeshServiceName` (default `Mesh Agent`), `-ActiveHoursStart` / `-ActiveHoursEnd`
-(default 6 and 0), `-ShutdownAt` (default `01:30`, PC clock; `''` for none), `-LockInput`, `-KeepBluetooth`, `-AllowRemovableStorage`, `-Reboot`, `-WhatIf`.
+(default 6 and 0), `-ShutdownAt` (default `01:30`, PC clock; `''` for none), `-LockInput`, `-KeepBluetooth`, `-AllowRemovableStorage`, `-Reboot`, `-WhatIf`,
+`-FromSavedState` (every setting not on the command line is taken from the previous install in `state.json`: browser, volumes,
+MeshAgent service, active hours, nightly shutdown, input lock, Bluetooth and storage choices. The updater and the one-time
+MeshCentral command use it. A PC without a previous install refuses it and changes nothing).
+
+The production ScreensPizza address is not written anywhere in this repository, so the kit has no default for `-ApiBase`.
 
 1. **Checks first.** Admin rights, 64-bit PowerShell, https URL, browser installed, MeshAgent service running.
    If MeshAgent is missing or stopped and `-LockInput` was asked for, the script stops before changing anything.
@@ -38,9 +50,11 @@ Parameters: `-StationUrl` (https; required on the first install, optional on lat
 6. **Browser policies** for Edge and Chrome (both are written, machine level).
 7. **Machine policies.** Power button, sleep button and lid do nothing. No sleep, no display off, no hibernate, no screen saver,
    no lock screen, no fast user switching, no toasts, no first-logon privacy screen, Windows Update active hours.
-8. **Scheduled tasks.** `\StationKiosk\Volume` runs every minute in the kiosk session. `\StationKiosk\MeshGuard` runs as SYSTEM every 5 minutes and starts the MeshAgent service if it is stopped. `\StationKiosk\NightlyShutdown` shuts the PC down every day at `-ShutdownAt` (default `01:30`) in the PC's own clock, with a 60-second warning so the browser closes and leaves the call cleanly. It does not catch up: a PC that was off at that time does not shut down when it is switched on. Staff switch the PC on with the power button (a short press on a PC that is off always starts it). `-ShutdownAt ''` removes the task.
+8. **Scheduled tasks.** `\StationKiosk\Volume` runs every minute in the kiosk session. `\StationKiosk\MeshGuard` runs as SYSTEM every 5 minutes and starts the MeshAgent service if it is stopped. `\StationKiosk\Updater` runs as SYSTEM 2 minutes after startup and then every hour (see "Kit updates"). `\StationKiosk\NightlyShutdown` shuts the PC down every day at `-ShutdownAt` (default `01:30`) in the PC's own clock, with a 60-second warning so the browser closes and leaves the call cleanly. It does not catch up: a PC that was off at that time does not shut down when it is switched on. Staff switch the PC on with the power button (a short press on a PC that is off always starts it). `-ShutdownAt ''` removes the task.
 9. **Input lock, last, and only with `-LockInput`.** By default local input is left working. With the switch: only if every earlier step worked and MeshAgent is still running. The restore record is saved to `state.json` before the first device is disabled.
-10. **Summary.** A reboot is needed afterwards (`-Reboot` does it).
+10. **Local facts endpoint.** A URL reservation (`netsh http add urlacl url=http://127.0.0.1:47613/ user=<PC>\<kiosk user>`) so the watchdog, which runs as the limited kiosk user, may serve facts to the station page. The browser policy `LocalNetworkAccessAllowedForUrls` = station origin (Edge and Chrome) so the page reads them without a prompt. Both are in the restore record and removed by the uninstall.
+11. **Watchdog restart.** When `Watchdog.ps1` changed and there is no `-Reboot`, the running watchdog is stopped. The kiosk shell starts the new one within a minute; the browser and the call keep running.
+12. **Summary.** A reboot is needed after a first install (`-Reboot` does it). A re-run on an installed PC works without one.
 
 ## Mechanism choices
 
@@ -191,6 +205,94 @@ The watchdog reads it every 2 s. No server is involved.
 
 Not verified on two-monitor station hardware yet: test on one pilot PC with two monitors first.
 
+### Facts for the station page (http://127.0.0.1:47613/)
+
+The watchdog serves measured facts about the PC to the station page, on this PC only (`127.0.0.1`). It runs on its own threads
+inside the watchdog: if it cannot start (for example the URL reservation is missing) it writes one line to `status\watchdog.log`
+and everything else keeps working.
+
+- `GET /facts` returns, refreshed once a second:
+  - `kit`: the kit version.
+  - `display.front`: the station window (not the `[station-media]` window) has the focus.
+  - `display.fullscreen`: that window exactly covers its monitor (the same test as the full-screen guard).
+  - `display.monitors`: the number of monitors Windows reports.
+  - `display.displayOn`: Windows' console display state (off, on, dimmed counts as on). `null` until Windows has said.
+  - `speakers`: every active playback device, with its name (the same name the browser shows), whether it is the Windows default, mute, volume level 0 to 100, and `peak`, the loudest level the device played in the last 2 seconds (sampled about 11 times a second).
+  - `mic`: the default recording device, with name, mute, `peak` (raw, before the browser's processing) and `zeroFor`, how many seconds its level has been exactly zero without a break (a dead microphone).
+- `POST /page` with `{ "managers": <n>, "at": "<time>" }`: the station page says how many managers are connected (every 10 s and on change). The watchdog writes it to `status\page.json`. The updater reads it to know whether the station is idle.
+- Every answer carries `Access-Control-Allow-Origin: <station origin>` and `Access-Control-Allow-Private-Network: true`. A request from any other web origin gets 403. `POST /page` needs the station origin; `GET /facts` also answers local programs without an origin (the test script uses that).
+
+### Heartbeat
+
+Every 60 seconds (the first one 5 to 60 seconds after the watchdog starts, at random) the watchdog sends
+`POST https://<screens-api-host>/api/kiosk/heartbeat` with the station key (the last part of the station URL), the kit version,
+the facts above and the updater's state. The result goes to `status\heartbeat.json`; a change of result goes to `status\watchdog.log`.
+ScreensPizza shows it in the **Stations kit** list (below).
+
+## Kit updates
+
+Stations update themselves. Nobody has to touch a station for a new kit version after the one-time command below.
+
+### How an update reaches a station
+
+1. HQ signs a new release (next section) and deploys ScreensPizza. ScreensPizza then serves `GET /api/kiosk/release`
+   (version, sha256 and signature) and `GET /api/kiosk/release/installer` (the installer).
+2. On each station the `\StationKiosk\Updater` task (SYSTEM) asks for the release 2 minutes after startup and then every hour.
+3. It does nothing when the release is not newer than the installed kit.
+4. It downloads the installer and checks two things: the sha256 of the bytes, and the signature over
+   `stationkiosk|<version>|<sha256>` with the public key built into the kit. If either fails it logs it, reports
+   `verify_failed` and changes nothing. Only someone with the private key can make a release a station accepts.
+5. It installs only when the station is idle: the station page reported 0 managers connected in the last 30 seconds, or the page has not
+   reported for 5 minutes, or the PC started less than 10 minutes ago. Otherwise it waits up to 25 minutes and tries again the next hour.
+6. Install: the current kit is kept as `previous\Install-StationKiosk.ps1`, the new installer runs with `-FromSavedState`
+   (same URL, same settings, no reboot), and the watchdog is restarted. The browser keeps running.
+7. If no heartbeat from a watchdog of the new version is seen within 10 minutes, the updater runs the previous installer again
+   (rollback), reports `rolled_back` and does not try that version again for 24 hours.
+
+Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The state (`ok`, `applying`, `rolled_back`,
+`verify_failed`, `error`) and a note travel with every heartbeat.
+
+### Releasing a new kit version
+
+1. Change the kit. Raise `$KIT_VERSION` at the top of `Install-StationKiosk.ps1` (`YYYY.MM.DD.N`, higher than the last release:
+   stations only take a higher version).
+2. On the HQ PC that holds the private key, from the repository root:
+   ```
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File kiosk\Sign-KioskRelease.ps1 -PrivateKeyPath "<path to kit-signing-private.xml>"
+   ```
+   It refuses an installer that does not parse or is not plain ASCII, and a key that does not match the public key in the kit.
+   It writes `kiosk\releases\Install-StationKiosk.ps1` and `kiosk\releases\current.json`. The private key is only read; never copy it into a repository.
+3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
+4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
+
+The current release is **2026.12.09.1**, sha256 `39c5e61b2d67a34b1ff26c5e7b30ab4cb96cbb54173fe8ae296bf270b65c1f92`.
+
+### One-time MeshCentral command (stations that have an older kit)
+
+Stations installed before the self-updating kit have no updater yet. Run this once on the whole station device group:
+**My Devices**, select the stations, **Group Action**, **Run commands**, **Windows Command Prompt**, **Run as agent**, and paste
+(one line; replace `<screens-api-host>` with the ScreensPizza host):
+
+```
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $a='https://<screens-api-host>'; $f=Join-Path $env:ProgramData 'StationKiosk\Install-StationKiosk.download.ps1'; (New-Object Net.WebClient).DownloadFile($a+'/api/kiosk/release/installer',$f); if((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '39c5e61b2d67a34b1ff26c5e7b30ab4cb96cbb54173fe8ae296bf270b65c1f92'){Remove-Item -LiteralPath $f -Force; Write-Output 'StationKiosk: installer sha256 mismatch, nothing changed'; exit 9}; & $f -ApiBase $a -FromSavedState; $c=$LASTEXITCODE; Remove-Item -LiteralPath $f -Force; exit $c"
+```
+
+What it does: downloads the released installer, checks it against the sha256 written in the command (the release above),
+and runs it with the station's saved settings (`state.json`: URL, browser, volumes, input lock ...) plus the API base.
+No file upload, no reboot: the new watchdog starts within a minute and the first heartbeat follows.
+
+- Choose **Windows Command Prompt**, not PowerShell: in a PowerShell box the `$` signs would be read too early.
+- Exit code 9: the server serves a different installer than the pinned one (a newer release went out). Put the sha256 from
+  `kiosk\releases\current.json` into the command and run it again.
+- Exit code 2: the PC has no previous install (no `state.json`) or the API base is not https. Nothing was changed.
+- Running it again on a station that already has the new kit is harmless.
+
+### Stations kit list
+
+In the dashboard, Screen Project monitoring, HQ only. One row per station, problems first: not linked, old kit, not reporting
+(no heartbeat for 3 minutes), outdated, fine. Columns: store, station, linked, kit version, last seen, screen (front, full screen,
+monitors), speaker (name, level, muted), microphone, updater state. A station that never ran the one-time command shows no kit version.
+
 ## Edition notes
 
 - Designed for Windows 10/11 **Pro**. Nothing in the kit needs Enterprise or Education.
@@ -210,11 +312,11 @@ Use the device's **Terminal** tab in MeshCentral (admin shell), or `meshctrl she
 1. Upload the three scripts with the device's **Files** tab to `C:\StationKit`.
 2. Dry run. Nothing changes:
    ```
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -StationUrl "https://<dashboard-host>/en/station/<key>" -WhatIf
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -StationUrl "https://<dashboard-host>/en/station/<key>" -ApiBase "https://<screens-api-host>" -WhatIf
    ```
 3. Install (local input stays working: the lock is opt-in), then reboot:
    ```
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -StationUrl "https://<dashboard-host>/en/station/<key>" -Reboot
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -StationUrl "https://<dashboard-host>/en/station/<key>" -ApiBase "https://<screens-api-host>" -Reboot
    ```
 4. After the reboot, watch through MeshCentral remote desktop. The page must be full screen, camera and microphone live, sound playing, no prompt.
 5. Run the test. The input lock shows as a WARN (not applied), everything else should PASS:
@@ -226,13 +328,12 @@ Use the device's **Terminal** tab in MeshCentral (admin shell), or `meshctrl she
 
 ### Updating PCs that already have the kit
 
-No new links and no per-PC command. Upload the new `Install-StationKiosk.ps1` and `Test-StationKiosk.ps1` to `C:\StationKit` with a MeshCentral Group Action, then run this on the whole group:
+Stations with the self-updating kit update themselves (see "Kit updates"). Stations with an older kit need the one-time
+MeshCentral command in "Kit updates" once; after that, nothing.
 
-```
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -Reboot
-```
-
-The station URL, the kiosk user and the device binding are kept. A PC that never had the kit refuses the command and changes nothing.
+The manual way still works: upload the new `Install-StationKiosk.ps1` to `C:\StationKit` and run
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -FromSavedState -ApiBase https://<screens-api-host>`
+(`-ApiBase` only the first time). The station URL, the kiosk user, the settings and the device binding are kept. A PC that never had the kit refuses the command and changes nothing.
 
 ### All PCs (first install)
 
@@ -247,7 +348,7 @@ Import-Csv .\stations.csv | ForEach-Object {
     foreach ($f in 'Install-StationKiosk.ps1', 'Uninstall-StationKiosk.ps1', 'Test-StationKiosk.ps1') {
         node meshctrl.js upload --id $_.deviceid --file ".\$f" --target 'C:\StationKit' @login
     }
-    node meshctrl.js runcommand --id $_.deviceid --reply @login --run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -StationUrl $($_.url) -Reboot"
+    node meshctrl.js runcommand --id $_.deviceid --reply @login --run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\StationKit\Install-StationKiosk.ps1 -StationUrl $($_.url) -ApiBase https://<screens-api-host> -Reboot"
 }
 ```
 
@@ -283,6 +384,7 @@ That has to be solved in the dashboard (rotate keys, bind a key to one device, a
 11. Leave it running for 24 hours. No sleep, no blank display, no toast, no update prompt on screen.
 12. `Uninstall-StationKiosk.ps1 -InputOnly -Reboot` gives input back. A second install locks it again. A full uninstall with `-RemoveUser` leaves a normal PC.
 13. If antivirus or AppLocker / WDAC is in use: the in-memory C# compile (`Add-Type`) and the hidden PowerShell watchdog must be allowed.
+14. Facts and updates: `Test-StationKiosk.ps1` shows PASS for the URL reservation, the facts endpoint, the kit version and a heartbeat in the last 3 minutes. Open `edge://policy` (or `chrome://policy`) and check `LocalNetworkAccessAllowedForUrls`. Play sound in a call and confirm the speaker `peak` rises in the facts; switch the monitor off and see whether `displayOn` turns false. Publish a test release with a higher version and watch `status\updater.log` install it while no manager is connected.
 
 ## Recovery
 
@@ -411,3 +513,15 @@ Stated plainly so nobody takes these as facts:
 11. System Restore as the recovery path: the restore point is best effort and its effect on the input lock was not tested.
 12. MeshCentral UI: labels come from the source file, not from a running server. The remove control in "User Authorizations", the location of "Generate Report..." and the per-device events view were not verified. Removing a user group from a device group with `RemoveUserFromDeviceGroup` was read from the source, not tested.
 13. Loading the new user's registry hive after `CreateProfile` (documented API) and writing the shell policy before the first logon is a standard technique, untested here.
+14. **Facts, heartbeat, updater (kit 2026.12.09.1).** Checked on a Windows 11 Pro development PC, not on a station: every script parses;
+    all inline C# compiles; the facts code ran there and gave real values (speaker and microphone names, levels, mute, `displayOn` from the
+    message-only window, monitor count); the endpoint answered on 127.0.0.1:47613 with the CORS and private network headers, 403 for
+    another origin, 204 for `POST /page`; a heartbeat POST reached a local test receiver; the updater ran end to end against a local test
+    server with a test key (no release, current, sha256 mismatch, bad signature, wait for idle, install and confirm, rollback, 24 h skip);
+    the one-time command ran through `cmd.exe` (download, pin check, exit codes). Not observed: the endpoint as the limited kiosk user
+    behind the URL reservation, the Edge and Chrome `LocalNetworkAccessAllowedForUrls` policy taking effect, `peak` above 0 while sound
+    plays (nothing was played on the test PC), `displayOn` going false when a station monitor sleeps or is switched off (some monitors
+    do not tell Windows), the Updater task as SYSTEM, a real update and rollback on a station, and re-registering tasks while the
+    updater runs. Try all of these on the pilot PC first.
+15. Rollback counts a heartbeat as soon as the new watchdog has sent one (whatever ScreensPizza answered), so a ScreensPizza outage
+    during an update does not cause a rollback. A new kit that runs but cannot reach ScreensPizza is therefore not rolled back.

@@ -11,10 +11,14 @@
   Read README.md first. Test on one pilot PC before a wider rollout.
 
 .EXAMPLE
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -StationUrl "https://dashboard.example.com/en/station/KEY" -WhatIf
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -StationUrl "https://dashboard.example.com/en/station/KEY" -ApiBase "https://screens.example.com" -WhatIf
 
 .EXAMPLE
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -StationUrl "https://dashboard.example.com/en/station/KEY" -Reboot
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -StationUrl "https://dashboard.example.com/en/station/KEY" -ApiBase "https://screens.example.com" -Reboot
+
+.EXAMPLE
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-StationKiosk.ps1 -FromSavedState
+  (repeats the previous install of this PC with every saved setting; this is what the updater runs)
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -49,11 +53,22 @@ param(
     # Do not deny access to removable storage.
     [switch]$AllowRemovableStorage,
     # Restart the PC 15 seconds after a successful install.
-    [switch]$Reboot
+    [switch]$Reboot,
+
+    # ScreensPizza API base, for example https://<screens-api-host> (heartbeat and kit updates). Required the first
+    # time this kit version is installed on a PC; later runs reuse the saved value.
+    [string]$ApiBase,
+    # Take every setting that is not on the command line from the previous install (state.json): browser, volumes,
+    # MeshAgent service, active hours, nightly shutdown, input lock, Bluetooth and storage choices. Used by the
+    # updater and by the one-time MeshCentral command; refuses to run on a PC without a previous install.
+    [switch]$FromSavedState
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+# Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
+$KIT_VERSION = '2026.12.09.1'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -68,6 +83,10 @@ $script:WatchdogFile = Join-Path $script:Dir 'Watchdog.ps1'
 $script:GuardFile    = Join-Path $script:Dir 'MeshGuard.ps1'
 $script:TickExe      = Join-Path $script:Dir 'StationKioskTick.exe'
 $script:VolumeStatus = Join-Path $script:StatusDir 'volume.json'
+$script:UpdaterFile  = Join-Path $script:Dir 'Updater.ps1'
+$script:InstallerCopy = Join-Path $script:Dir 'Install-StationKiosk.ps1'   # the updater keeps it as previous\ before an update
+$script:FactsUrl     = 'http://127.0.0.1:47613/'                         # the watchdog's local facts endpoint
+$script:WatchdogChanged = $false
 $script:TaskPath     = '\StationKiosk\'
 $script:Errors       = 0
 $script:Warnings     = 0
@@ -140,6 +159,7 @@ function New-State {
         KioskUser = $null; KioskSid = $null; UserCreated = $false
         Browser = $null; Origin = $null; StationUrl = $null; Volume = $null; MicVolume = $null
         MeshServiceName = $null; InputLocked = $false; HibernateWasEnabled = $null
+        KitVersion = $null; ApiBase = $null; UrlAcl = $null
         Registry = (New-Object System.Collections.ArrayList)
         KeysCreated = (New-Object System.Collections.ArrayList)
         DisabledDevices = (New-Object System.Collections.ArrayList)
@@ -839,6 +859,753 @@ $lastPlaceAt = [datetime]::MinValue     # moving a window at most once per 10 s
 $lastMediaLaunchAt = [datetime]::MinValue
 $mediaFullscreened = @{}                # media window handles already sent F11
 
+# Local facts for the station page (http://127.0.0.1:47613/: GET /facts, POST /page) and the heartbeat to
+# ScreensPizza every 60 s. All of it runs on background threads inside this process, so nothing here can hold
+# up or stop the loop below. If it cannot start (no URL reservation, compile error), the rest works as before.
+$factsOk = $false
+try {
+    $fcfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+    $stationUri = [Uri][string]$fcfg.StationUrl
+    $factsOrigin = $stationUri.GetLeftPart([UriPartial]::Authority)
+    $factsKey = @($stationUri.AbsolutePath.TrimEnd('/').Split('/'))[-1]
+    $kitVersion = ''
+    if ($fcfg.PSObject.Properties['KitVersion']) { $kitVersion = [string]$fcfg.KitVersion }
+    $apiBase = ''
+    if ($fcfg.PSObject.Properties['ApiBase']) { $apiBase = ([string]$fcfg.ApiBase).TrimEnd('/') }
+    $browserName = [System.IO.Path]::GetFileNameWithoutExtension([string]$fcfg.BrowserPath)
+Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace StationKioskFacts
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    internal class MMDeviceEnumeratorCom { }
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+    }
+
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int Item(uint index, out IMMDevice device);
+    }
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore properties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out int state);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PROPERTYKEY { public Guid fmtid; public int pid; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PROPVARIANT { public ushort vt; public ushort r1; public ushort r2; public ushort r3; public IntPtr p1; public IntPtr p2; }
+
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+        [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT value);
+        [PreserveSig] int Commit();
+    }
+
+    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr notify);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr notify);
+        [PreserveSig] int GetChannelCount(out uint count);
+        [PreserveSig] int SetMasterVolumeLevel(float levelDb, ref Guid context);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid context);
+        [PreserveSig] int GetMasterVolumeLevel(out float levelDb);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+        [PreserveSig] int SetChannelVolumeLevel(uint channel, float levelDb, ref Guid context);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint channel, float level, ref Guid context);
+        [PreserveSig] int GetChannelVolumeLevel(uint channel, out float levelDb);
+        [PreserveSig] int GetChannelVolumeLevelScalar(uint channel, out float level);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    [Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioMeterInformation
+    {
+        [PreserveSig] int GetPeakValue(out float peak);
+        [PreserveSig] int GetMeteringChannelCount(out uint count);
+        [PreserveSig] int GetChannelsPeakValues(uint count, IntPtr peaks);
+        [PreserveSig] int QueryHardwareSupport(out uint mask);
+    }
+
+    internal class Endpoint
+    {
+        public string Id = "";
+        public string Name = "";
+        public IMMDevice Device;
+        public IAudioEndpointVolume Volume;
+        public IAudioMeterInformation Meter;
+        public float[] Peaks = new float[64];
+        public long[] PeakAt = new long[64];
+        public int Next;
+        public int Count;
+        public float Level = -1f;
+        public bool Muted;
+        public bool VolumeOk;
+        public bool Broken;
+        public long ZeroSince = -1;
+    }
+
+    // Facts about this station PC for the station page, read from Windows (window manager, Core Audio, power
+    // notifications). One background thread samples, one serves http://127.0.0.1:47613/, one sends the heartbeat,
+    // one receives display power notifications. Every thread catches its own errors.
+    public static class Service
+    {
+        const string Prefix = "http://127.0.0.1:47613/";
+        static readonly object Gate = new object();
+        static readonly Queue<string> Logs = new Queue<string>();
+        static readonly Stopwatch Clock = Stopwatch.StartNew();
+        static readonly Guid ConsoleDisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+        static bool started;
+        static string origin = "", kit = "", apiBase = "", key = "", statusDir = "", browserName = "", mediaMarker = "";
+        static volatile string snapshot;
+        static volatile int displayState = -1;   // -1 unknown, 0 off, 1 on, 2 dimmed
+        static int sessionId = -1;
+        static int[] browserPids = new int[0];
+        static long browserPidsAt = -100000;
+
+        public static void Start(string stationOrigin, string kitVersion, string api, string stationKey, string status, string browserProcess, string marker)
+        {
+            lock (Gate) { if (started) { return; } started = true; }
+            origin = (stationOrigin ?? "").TrimEnd('/');
+            kit = kitVersion ?? "";
+            apiBase = (api ?? "").TrimEnd('/');
+            key = stationKey ?? "";
+            statusDir = status ?? "";
+            browserName = browserProcess ?? "";
+            mediaMarker = marker ?? "";
+            try { sessionId = Process.GetCurrentProcess().SessionId; } catch (Exception) { }
+            snapshot = Build(new List<Endpoint>(), null, null, Clock.ElapsedMilliseconds);
+            Run(SamplerLoop, "facts-sampler");
+            Run(DisplayPowerLoop, "facts-display-power");
+            Run(ListenerLoop, "facts-http");
+            if (apiBase.Length > 0 && key.Length > 0) { Run(HeartbeatLoop, "facts-heartbeat"); }
+            else { Log("heartbeat off: no API base or station key in kiosk.json"); }
+        }
+
+        public static string Facts() { return snapshot; }
+
+        public static bool TryTakeLog(out string line)
+        {
+            lock (Logs) { if (Logs.Count > 0) { line = Logs.Dequeue(); return true; } }
+            line = null;
+            return false;
+        }
+
+        static void Log(string line) { lock (Logs) { if (Logs.Count < 200) { Logs.Enqueue(line); } } }
+
+        static void Run(ThreadStart body, string name)
+        {
+            Thread t = new Thread(body);
+            t.IsBackground = true;
+            t.Name = name;
+            t.Start();
+        }
+
+        static void Release(object o) { try { if (o != null && Marshal.IsComObject(o)) { Marshal.ReleaseComObject(o); } } catch (Exception) { } }
+
+        static string Esc(string s)
+        {
+            if (s == null) { return ""; }
+            StringBuilder b = new StringBuilder(s.Length + 8);
+            foreach (char c in s)
+            {
+                if (c == '\\') { b.Append("\\\\"); }
+                else if (c == '"') { b.Append("\\\""); }
+                else if (c < ' ') { b.Append("\\u").Append(((int)c).ToString("x4")); }
+                else { b.Append(c); }
+            }
+            return b.ToString();
+        }
+
+        static string Str(string s) { return s == null ? "null" : "\"" + Esc(s) + "\""; }
+
+        static string Num(double d) { return d.ToString("0.###", CultureInfo.InvariantCulture); }
+
+        static string UtcNow() { return DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture); }
+
+        // ---- audio and display sampling (about 11 samples a second; the facts are rebuilt once a second)
+
+        static void SamplerLoop()
+        {
+            while (true)
+            {
+                try { Sampler(); }
+                catch (Exception ex) { Log("facts sampler error, restarting it in 5 s: " + ex.Message); }
+                Thread.Sleep(5000);
+            }
+        }
+
+        static void Sampler()
+        {
+            IMMDeviceEnumerator en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
+            Dictionary<string, Endpoint> render = new Dictionary<string, Endpoint>();
+            Endpoint mic = null;
+            string defaultRender = null;
+            long lastEnum = -100000, lastBuild = -100000;
+            long due = Clock.ElapsedMilliseconds;
+            try
+            {
+                while (true)
+                {
+                    long now = Clock.ElapsedMilliseconds;
+                    if (now - lastEnum >= 3000) { Enumerate(en, render, ref mic, ref defaultRender); lastEnum = now; }
+                    bool broken = false;
+                    foreach (Endpoint e in render.Values) { if (!Sample(e, now, false)) { broken = true; } }
+                    if (mic != null && !Sample(mic, now, true)) { broken = true; }
+                    if (broken) { lastEnum = -100000; }
+                    if (now - lastBuild >= 1000)
+                    {
+                        foreach (Endpoint e in render.Values) { ReadVolume(e); }
+                        if (mic != null) { ReadVolume(mic); }
+                        List<Endpoint> list = new List<Endpoint>(render.Values);
+                        snapshot = Build(list, mic, defaultRender, now);
+                        lastBuild = now;
+                    }
+                    // Deadline based, so the long-run rate stays at one sample per 90 ms whatever the timer resolution.
+                    due += 90;
+                    long wait = due - Clock.ElapsedMilliseconds;
+                    if (wait < -1000) { due = Clock.ElapsedMilliseconds; wait = 0; }
+                    if (wait > 0) { Thread.Sleep((int)wait); }
+                }
+            }
+            finally
+            {
+                foreach (Endpoint e in render.Values) { Drop(e); }
+                if (mic != null) { Drop(mic); }
+                Release(en);
+            }
+        }
+
+        static void Enumerate(IMMDeviceEnumerator en, Dictionary<string, Endpoint> render, ref Endpoint mic, ref string defaultRender)
+        {
+            HashSet<string> seen = new HashSet<string>();
+            IMMDeviceCollection col;
+            if (en.EnumAudioEndpoints(0 /* eRender */, 1 /* DEVICE_STATE_ACTIVE */, out col) == 0 && col != null)
+            {
+                try
+                {
+                    uint n;
+                    if (col.GetCount(out n) != 0) { n = 0; }
+                    for (uint i = 0; i < n; i++)
+                    {
+                        IMMDevice d;
+                        if (col.Item(i, out d) != 0 || d == null) { continue; }
+                        string id;
+                        if (d.GetId(out id) != 0 || id == null) { Release(d); continue; }
+                        seen.Add(id);
+                        Endpoint e;
+                        if (render.TryGetValue(id, out e))
+                        {
+                            if (!e.Broken) { Release(d); continue; }
+                            Drop(e);
+                            render.Remove(id);
+                        }
+                        render[id] = Open(d, id);
+                    }
+                }
+                finally { Release(col); }
+            }
+            List<string> gone = new List<string>();
+            foreach (string id in render.Keys) { if (!seen.Contains(id)) { gone.Add(id); } }
+            foreach (string id in gone) { Drop(render[id]); render.Remove(id); }
+
+            defaultRender = null;
+            IMMDevice dr;
+            if (en.GetDefaultAudioEndpoint(0, 0 /* eConsole */, out dr) == 0 && dr != null)
+            {
+                string id;
+                if (dr.GetId(out id) == 0) { defaultRender = id; }
+                Release(dr);
+            }
+
+            IMMDevice dc;
+            if (en.GetDefaultAudioEndpoint(1 /* eCapture */, 0 /* eConsole */, out dc) == 0 && dc != null)
+            {
+                string id;
+                if (dc.GetId(out id) != 0 || id == null) { Release(dc); return; }
+                if (mic != null && mic.Id == id && !mic.Broken) { Release(dc); return; }
+                if (mic != null) { Drop(mic); }
+                mic = Open(dc, id);
+            }
+            else if (mic != null) { Drop(mic); mic = null; }
+        }
+
+        static Endpoint Open(IMMDevice d, string id)
+        {
+            Endpoint e = new Endpoint();
+            e.Id = id;
+            e.Device = d;
+            IPropertyStore ps;
+            if (d.OpenPropertyStore(0 /* STGM_READ */, out ps) == 0 && ps != null)
+            {
+                try
+                {
+                    PROPERTYKEY k = new PROPERTYKEY();
+                    k.fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");   // PKEY_Device_FriendlyName
+                    k.pid = 14;
+                    PROPVARIANT pv;
+                    if (ps.GetValue(ref k, out pv) == 0)
+                    {
+                        if (pv.vt == 31 /* VT_LPWSTR */ && pv.p1 != IntPtr.Zero) { e.Name = Marshal.PtrToStringUni(pv.p1); }
+                        PropVariantClear(ref pv);
+                    }
+                }
+                finally { Release(ps); }
+            }
+            object o;
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            if (d.Activate(ref iid, 23 /* CLSCTX_ALL */, IntPtr.Zero, out o) == 0 && o != null) { e.Volume = (IAudioEndpointVolume)o; }
+            iid = typeof(IAudioMeterInformation).GUID;
+            if (d.Activate(ref iid, 23, IntPtr.Zero, out o) == 0 && o != null) { e.Meter = (IAudioMeterInformation)o; }
+            return e;
+        }
+
+        static void Drop(Endpoint e)
+        {
+            Release(e.Meter); Release(e.Volume); Release(e.Device);
+            e.Meter = null; e.Volume = null; e.Device = null;
+        }
+
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
+
+        // False when the endpoint is gone (AUDCLNT_E_DEVICE_INVALIDATED and the like): the list is read again.
+        static bool Sample(Endpoint e, long now, bool isMic)
+        {
+            if (e.Meter == null) { return true; }
+            float p;
+            int hr = e.Meter.GetPeakValue(out p);
+            if (hr != 0) { e.Broken = true; e.ZeroSince = -1; return false; }
+            e.Peaks[e.Next] = p;
+            e.PeakAt[e.Next] = now;
+            e.Next = (e.Next + 1) % e.Peaks.Length;
+            if (e.Count < e.Peaks.Length) { e.Count++; }
+            if (isMic)
+            {
+                if (p == 0f) { if (e.ZeroSince < 0) { e.ZeroSince = now; } }
+                else { e.ZeroSince = -1; }
+            }
+            return true;
+        }
+
+        static void ReadVolume(Endpoint e)
+        {
+            e.VolumeOk = false;
+            if (e.Volume == null) { return; }
+            float l; bool m;
+            if (e.Volume.GetMasterVolumeLevelScalar(out l) != 0) { e.Broken = true; return; }
+            if (e.Volume.GetMute(out m) != 0) { e.Broken = true; return; }
+            e.Level = l; e.Muted = m; e.VolumeOk = true;
+        }
+
+        // Highest peak seen in the last 2 s, or -1 when there is no sample.
+        static float PeakMax(Endpoint e, long now)
+        {
+            float max = -1f;
+            int n = Math.Min(e.Count, e.Peaks.Length);
+            for (int i = 0; i < n; i++)
+            {
+                if (now - e.PeakAt[i] <= 2000 && e.Peaks[i] > max) { max = e.Peaks[i]; }
+            }
+            return max;
+        }
+
+        static string Build(List<Endpoint> render, Endpoint mic, string defaultRender, long now)
+        {
+            bool front = false, full = false;
+            try { DisplayFacts(out front, out full); } catch (Exception) { }
+            int monitors = 0;
+            try { monitors = GetSystemMetrics(80 /* SM_CMONITORS */); } catch (Exception) { }
+            int ds = displayState;
+            StringBuilder b = new StringBuilder(512);
+            b.Append("{\"v\":1,\"kit\":").Append(Str(kit)).Append(",\"at\":\"").Append(UtcNow()).Append("\"");
+            b.Append(",\"display\":{\"front\":").Append(front ? "true" : "false");
+            b.Append(",\"fullscreen\":").Append(full ? "true" : "false");
+            b.Append(",\"monitors\":").Append(monitors.ToString(CultureInfo.InvariantCulture));
+            b.Append(",\"displayOn\":").Append(ds < 0 ? "null" : (ds == 0 ? "false" : "true")).Append("}");
+            b.Append(",\"speakers\":[");
+            render.Sort(delegate (Endpoint x, Endpoint y)
+            {
+                bool dx = x.Id == defaultRender, dy = y.Id == defaultRender;
+                if (dx != dy) { return dx ? -1 : 1; }
+                return string.Compare(x.Name, y.Name, StringComparison.OrdinalIgnoreCase);
+            });
+            bool first = true;
+            foreach (Endpoint e in render)
+            {
+                if (!first) { b.Append(","); }
+                first = false;
+                float pk = PeakMax(e, now);
+                b.Append("{\"name\":").Append(Str(e.Name));
+                b.Append(",\"default\":").Append(e.Id == defaultRender ? "true" : "false");
+                b.Append(",\"muted\":").Append(e.VolumeOk ? (e.Muted ? "true" : "false") : "null");
+                b.Append(",\"level\":").Append(e.VolumeOk ? ((int)Math.Round(e.Level * 100f)).ToString(CultureInfo.InvariantCulture) : "null");
+                b.Append(",\"peak\":").Append(pk < 0f ? "null" : Num(pk)).Append("}");
+            }
+            b.Append("]");
+            if (mic == null)
+            {
+                b.Append(",\"mic\":{\"name\":null,\"present\":false,\"muted\":null,\"peak\":null,\"zeroFor\":0}");
+            }
+            else
+            {
+                float pk = PeakMax(mic, now);
+                long zero = mic.ZeroSince < 0 ? 0 : (now - mic.ZeroSince) / 1000;
+                b.Append(",\"mic\":{\"name\":").Append(Str(mic.Name));
+                b.Append(",\"present\":true");
+                b.Append(",\"muted\":").Append(mic.VolumeOk ? (mic.Muted ? "true" : "false") : "null");
+                b.Append(",\"peak\":").Append(pk < 0f ? "null" : Num(pk));
+                b.Append(",\"zeroFor\":").Append(zero.ToString(CultureInfo.InvariantCulture)).Append("}");
+            }
+            b.Append("}");
+            return b.ToString();
+        }
+
+        // ---- the station window (same rules as the watchdog: a visible, unowned, titled top-level window of the
+        // browser in this session whose title does not carry the media marker)
+
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public int dwFlags; }
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hWnd, int flags);
+        [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+
+        static int[] BrowserPids()
+        {
+            long now = Clock.ElapsedMilliseconds;
+            if (now - browserPidsAt < 3000) { return browserPids; }
+            browserPidsAt = now;
+            List<int> ids = new List<int>();
+            if (browserName.Length > 0)
+            {
+                Process[] all = Process.GetProcessesByName(browserName);
+                foreach (Process p in all)
+                {
+                    try { if (sessionId < 0 || p.SessionId == sessionId) { ids.Add(p.Id); } } catch (Exception) { }
+                    p.Dispose();
+                }
+            }
+            browserPids = ids.ToArray();
+            return browserPids;
+        }
+
+        static IntPtr StationWindow()
+        {
+            HashSet<uint> ids = new HashSet<uint>();
+            foreach (int id in BrowserPids()) { ids.Add((uint)id); }
+            if (ids.Count == 0) { return IntPtr.Zero; }
+            IntPtr found = IntPtr.Zero;
+            StringBuilder sb = new StringBuilder(512);
+            EnumWindowsProc cb = delegate (IntPtr h, IntPtr l)
+            {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (!ids.Contains(pid) || !IsWindowVisible(h) || GetWindow(h, 4 /* GW_OWNER */) != IntPtr.Zero) { return true; }
+                sb.Length = 0;
+                GetWindowText(h, sb, sb.Capacity);
+                if (sb.Length == 0) { return true; }
+                if (mediaMarker.Length > 0 && sb.ToString().Contains(mediaMarker)) { return true; }
+                found = h;
+                return false;
+            };
+            EnumWindows(cb, IntPtr.Zero);
+            GC.KeepAlive(cb);
+            return found;
+        }
+
+        // Same test as StationKioskWin.CoverageProblem: "" when the window exactly covers its monitor.
+        static string CoverageProblem(IntPtr hWnd)
+        {
+            if (IsIconic(hWnd)) { return "minimized"; }
+            RECT w;
+            if (!GetWindowRect(hWnd, out w)) { return ""; }
+            MONITORINFO mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfo(MonitorFromWindow(hWnd, 2), ref mi)) { return ""; }
+            RECT m = mi.rcMonitor;
+            if (Math.Abs(w.Left - m.Left) <= 2 && Math.Abs(w.Top - m.Top) <= 2 && Math.Abs(w.Right - m.Right) <= 2 && Math.Abs(w.Bottom - m.Bottom) <= 2) { return ""; }
+            return "not covering";
+        }
+
+        static void DisplayFacts(out bool front, out bool full)
+        {
+            front = false; full = false;
+            IntPtr station = StationWindow();
+            if (station == IntPtr.Zero) { return; }
+            front = GetForegroundWindow() == station;
+            full = CoverageProblem(station).Length == 0;
+        }
+
+        // ---- display power: GUID_CONSOLE_DISPLAY_STATE through a message-only window on its own thread
+
+        delegate IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WNDCLASSEX
+        {
+            public int cbSize; public int style; public WndProc lpfnWndProc; public int cbClsExtra; public int cbWndExtra;
+            public IntPtr hInstance; public IntPtr hIcon; public IntPtr hCursor; public IntPtr hbrBackground;
+            public string lpszMenuName; public string lpszClassName; public IntPtr hIconSm;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int x; public int y; }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern ushort RegisterClassEx(ref WNDCLASSEX wc);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateWindowEx(int exStyle, string className, string windowName, int style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")] static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);
+        [DllImport("user32.dll")] static extern int GetMessage(out MSG msg, IntPtr hWnd, uint min, uint max);
+        [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG msg);
+        [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref MSG msg);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+        static WndProc powerProc;
+
+        static void DisplayPowerLoop()
+        {
+            try
+            {
+                powerProc = new WndProc(PowerWndProc);
+                WNDCLASSEX wc = new WNDCLASSEX();
+                wc.cbSize = Marshal.SizeOf(typeof(WNDCLASSEX));
+                wc.lpfnWndProc = powerProc;
+                wc.hInstance = GetModuleHandle(null);
+                wc.lpszClassName = "StationKioskFactsPower";
+                if (RegisterClassEx(ref wc) == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                IntPtr hwnd = CreateWindowEx(0, wc.lpszClassName, "", 0, 0, 0, 0, 0, new IntPtr(-3) /* HWND_MESSAGE */, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                if (hwnd == IntPtr.Zero) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                Guid g = ConsoleDisplayState;
+                if (RegisterPowerSettingNotification(hwnd, ref g, 0 /* DEVICE_NOTIFY_WINDOW_HANDLE */) == IntPtr.Zero) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                MSG m;
+                while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref m); DispatchMessage(ref m); }
+            }
+            catch (Exception ex) { Log("display power state unknown (displayOn stays null): " + ex.Message); }
+        }
+
+        static IntPtr PowerWndProc(IntPtr h, uint msg, IntPtr w, IntPtr l)
+        {
+            if (msg == 0x0218 /* WM_POWERBROADCAST */ && w.ToInt64() == 0x8013 /* PBT_POWERSETTINGCHANGE */ && l != IntPtr.Zero)
+            {
+                try
+                {
+                    byte[] gb = new byte[16];
+                    Marshal.Copy(l, gb, 0, 16);
+                    if (new Guid(gb) == ConsoleDisplayState && Marshal.ReadInt32(l, 16) >= 4)
+                    {
+                        int s = Marshal.ReadInt32(l, 20);
+                        if (s != displayState) { displayState = s; Log("display power: " + (s == 0 ? "off" : (s == 2 ? "dimmed" : "on"))); }
+                    }
+                }
+                catch (Exception) { }
+                return new IntPtr(1);
+            }
+            return DefWindowProc(h, msg, w, l);
+        }
+
+        // ---- http://127.0.0.1:47613/
+
+        static void ListenerLoop()
+        {
+            string lastError = null;
+            while (true)
+            {
+                HttpListener listener = null;
+                try
+                {
+                    listener = new HttpListener();
+                    listener.Prefixes.Add(Prefix);
+                    listener.Start();
+                    try { listener.TimeoutManager.EntityBody = TimeSpan.FromSeconds(5); } catch (Exception) { }
+                    Log("facts endpoint listening on " + Prefix + " for " + origin);
+                    lastError = null;
+                    while (true)
+                    {
+                        HttpListenerContext c = listener.GetContext();
+                        try { Handle(c); }
+                        catch (Exception ex) { try { c.Response.StatusCode = 500; } catch (Exception) { } Log("facts request failed: " + ex.Message); }
+                        finally { try { c.Response.Close(); } catch (Exception) { } }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (ex.Message != lastError) { Log("facts endpoint not available, retrying every minute: " + ex.Message); lastError = ex.Message; }
+                }
+                finally { if (listener != null) { try { listener.Close(); } catch (Exception) { } } }
+                Thread.Sleep(60000);
+            }
+        }
+
+        static void Handle(HttpListenerContext c)
+        {
+            HttpListenerRequest q = c.Request;
+            HttpListenerResponse r = c.Response;
+            r.AddHeader("Access-Control-Allow-Origin", origin);
+            r.AddHeader("Access-Control-Allow-Private-Network", "true");
+            r.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            r.AddHeader("Access-Control-Allow-Headers", "content-type");
+            r.AddHeader("Cache-Control", "no-store");
+            string from = q.Headers["Origin"];
+            bool fromStation = from != null && string.Equals(from.TrimEnd('/'), origin, StringComparison.OrdinalIgnoreCase);
+            if (from != null && !fromStation) { r.StatusCode = 403; return; }
+            string method = q.HttpMethod ?? "";
+            string path = q.Url.AbsolutePath;
+            if (method == "OPTIONS") { r.StatusCode = 204; return; }
+            if (method == "GET" && path == "/facts")
+            {
+                byte[] body = new UTF8Encoding(false).GetBytes(snapshot ?? "{}");
+                r.StatusCode = 200;
+                r.ContentType = "application/json; charset=utf-8";
+                r.ContentLength64 = body.Length;
+                r.OutputStream.Write(body, 0, body.Length);
+                return;
+            }
+            if (method == "POST" && path == "/page")
+            {
+                // Only the station page itself may report (a request without an Origin is not a browser page).
+                if (!fromStation) { r.StatusCode = 403; return; }
+                byte[] buf = new byte[4096];
+                int total = 0, n;
+                Stream s = q.InputStream;
+                while (total < buf.Length && (n = s.Read(buf, total, buf.Length - total)) > 0) { total += n; }
+                string text = Encoding.UTF8.GetString(buf, 0, total);
+                Match m = Regex.Match(text, "\"managers\"\\s*:\\s*(\\d{1,6})");
+                if (!m.Success) { r.StatusCode = 400; return; }
+                Match at = Regex.Match(text, "\"at\"\\s*:\\s*\"([0-9A-Za-z:.+\\-]{1,40})\"");
+                string json = "{\"managers\":" + m.Groups[1].Value + ",\"at\":" + (at.Success ? "\"" + at.Groups[1].Value + "\"" : "null")
+                    + ",\"receivedAt\":\"" + UtcNow() + "\"}";
+                WriteStatus("page.json", json);
+                r.StatusCode = 204;
+                return;
+            }
+            r.StatusCode = 404;
+        }
+
+        static string lastWriteError;
+        static void WriteStatus(string name, string json)
+        {
+            try
+            {
+                string target = Path.Combine(statusDir, name);
+                string tmp = target + ".tmp";
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                if (File.Exists(target)) { File.Replace(tmp, target, null); } else { File.Move(tmp, target); }
+            }
+            catch (Exception ex)
+            {
+                if (ex.Message != lastWriteError) { Log("status\\" + name + " not written: " + ex.Message); lastWriteError = ex.Message; }
+            }
+        }
+
+        // ---- heartbeat to ScreensPizza every 60 s
+
+        static void HeartbeatLoop()
+        {
+            Random rng = new Random(Guid.NewGuid().GetHashCode());
+            Thread.Sleep(rng.Next(5000, 60000));   // spread: stations that start together do not all call at once
+            string lastResult = null;
+            while (true)
+            {
+                string result;
+                int status = 0;
+                try
+                {
+                    string body = "{\"key\":" + Str(key) + ",\"kit\":" + Str(kit) + ",\"facts\":" + (snapshot ?? "null") + ",\"updater\":" + UpdaterJson() + "}";
+                    status = Post(apiBase + "/api/kiosk/heartbeat", body);
+                    result = "HTTP " + status.ToString(CultureInfo.InvariantCulture);
+                }
+                catch (Exception ex) { result = "failed: " + ex.Message; }
+                WriteStatus("heartbeat.json", "{\"kit\":" + Str(kit) + ",\"at\":\"" + UtcNow() + "\",\"status\":" + status.ToString(CultureInfo.InvariantCulture) + ",\"result\":" + Str(result) + "}");
+                if (result != lastResult) { Log("heartbeat: " + result); lastResult = result; }
+                Thread.Sleep(60000);
+            }
+        }
+
+        static int Post(string url, string body)
+        {
+            ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | (SecurityProtocolType)3072;   // TLS 1.2
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "POST";
+            req.ContentType = "application/json";
+            req.Accept = "application/json";
+            req.UserAgent = "StationKiosk/" + kit;
+            req.Timeout = 15000;
+            req.ReadWriteTimeout = 15000;
+            byte[] b = new UTF8Encoding(false).GetBytes(body);
+            req.ContentLength = b.Length;
+            try
+            {
+                using (Stream s = req.GetRequestStream()) { s.Write(b, 0, b.Length); }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { return (int)resp.StatusCode; }
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse er = ex.Response as HttpWebResponse;
+                if (er != null) { int code = (int)er.StatusCode; er.Close(); return code; }
+                throw;
+            }
+        }
+
+        // The updater's last state from status\updater.json (written by the SYSTEM updater task).
+        static string UpdaterJson()
+        {
+            string state = "ok", note = "\"updater has not reported yet\"";
+            try
+            {
+                string path = Path.Combine(statusDir, "updater.json");
+                if (File.Exists(path) && new FileInfo(path).Length < 65536)
+                {
+                    string text = File.ReadAllText(path);
+                    Match m = Regex.Match(text, "\"state\"\\s*:\\s*\"(ok|applying|rolled_back|verify_failed|error)\"");
+                    state = m.Success ? m.Groups[1].Value : "error";
+                    Match n = Regex.Match(text, "\"note\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\")");
+                    note = n.Success ? n.Groups[1].Value : "\"\"";
+                }
+            }
+            catch (Exception ex) { state = "error"; note = Str("updater status unreadable: " + ex.Message); }
+            return "{\"state\":\"" + state + "\",\"note\":" + note + "}";
+        }
+    }
+}
+"@
+    [StationKioskFacts.Service]::Start($factsOrigin, $kitVersion, $apiBase, $factsKey, (Join-Path $dir 'status'), $browserName, $mediaMarker)
+    $factsOk = $true
+    Write-WatchdogLog ("facts and heartbeat started (kit {0})" -f $kitVersion)
+} catch { Write-WatchdogLog ("facts endpoint and heartbeat off: " + $_.Exception.Message) }
+
 # Switches Windows between showing the same picture on every monitor ('clone') and one desktop across
 # them ('extend'). Once per change of choice, and never more than once per 2 minutes.
 function Set-DisplayTopology {
@@ -975,6 +1742,9 @@ function Start-StationBrowser {
 }
 
 while ($true) {
+    if ($factsOk) {
+        try { $factsLine = $null; while ([StationKioskFacts.Service]::TryTakeLog([ref]$factsLine)) { Write-WatchdogLog $factsLine } } catch { }
+    }
     try {
         $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
         $name = [System.IO.Path]::GetFileNameWithoutExtension($cfg.BrowserPath)
@@ -1194,6 +1964,288 @@ try {
 }
 '@
 
+# Kit self-update. Runs as SYSTEM from the task \StationKiosk\Updater (2 minutes after startup, then every hour).
+$UpdaterSource = @'
+# StationKiosk updater. Written by Install-StationKiosk.ps1; do not edit on the station (it is overwritten).
+# Fetches <ApiBase>/api/kiosk/release, and when it names a newer kit whose installer matches its sha256 and
+# signature, installs it while no manager is connected (or in the first 10 minutes after boot), with the
+# settings saved in state.json. If the new watchdog does not send a heartbeat within 10 minutes, the
+# previous installer is run again and that version is not tried for 24 hours.
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$statusDir = Join-Path $dir 'status'
+$logPath = Join-Path $statusDir 'updater.log'
+$controlPath = Join-Path $dir 'updater-state.json'   # SYSTEM and administrators only (the kiosk user can only read it)
+$publicPath = Join-Path $statusDir 'updater.json'     # sent with the watchdog's heartbeat
+$currentInstaller = Join-Path $dir 'Install-StationKiosk.ps1'
+$previousInstaller = Join-Path $dir 'previous\Install-StationKiosk.ps1'
+$stagedInstaller = Join-Path $dir 'staging\Install-StationKiosk.ps1'
+$PublicKey = '<RSAKeyValue><Modulus>2Pz0ksMmp3aeVvsd7zsJqxLoJM1LAWC2Rj7gY+M9oDGrdeEe+KpBiGAKx82laBan1RS2YSXuu/9h7NcZrYUQM892YgZAZUQSA2lw9gvPtPVE7+0T69GI7aIC2N3aEl5WOu9/5iLP4HgcGpZbddbdAaZnuYmxZRHQ+Gs6X0IO3OtJhJ9pr7YqZJM9SQvyrGzbVhMePXT8/pcC4/WCk4gdWqoAgEDX26jhsaBs96p1Qz8MP1k8kMijrya98+iiAw+m9PUeGKzu3NCWe0e20uc3rBpq6kDf0WmLmUdQWpirYtZwv7rYT4sVY7BMM7pgqqLcNwpSgGDyTk9tQLUq2fXcrL1c2RU3ofoo1RG1qkqbf8nLyKZoZOH5MYEqjxemsis8a+zKTt0kFcJTS60CDsJmwHtDFzZoh8pH99fGW32OHCXnfAXooXzCVjdA/Z+DMWxzpAhfr2mNr35UcQn9mFy1ZS+KWEGpLO/2Vy6OHa12ZoLL6SwpI/wR8E7K2tQALBJd</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+
+function Write-UpdaterLog {
+    param([string]$Message)
+    try {
+        if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 1MB)) {
+            Move-Item -LiteralPath $logPath -Destination ($logPath + '.1') -Force
+        }
+        [System.IO.File]::AppendAllText($logPath, ('{0} {1}' -f (Get-Date -Format 's'), $Message) + [Environment]::NewLine)
+    } catch { }
+}
+
+function Get-Prop {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p -and ($null -ne $p.Value)) { return $p.Value }
+    return $Default
+}
+
+function Read-JsonFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) } catch { Write-UpdaterLog "unreadable: $Path ($($_.Exception.Message))"; return $null }
+}
+
+function Write-JsonFile {
+    param([string]$Path, $Data)
+    $tmp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Data -Depth 4 -Compress), $utf8)
+    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $Path) }
+}
+
+function Set-UpdaterStatus {
+    param([ValidateSet('ok', 'applying', 'rolled_back', 'verify_failed', 'error')][string]$State, [string]$Note)
+    try { Write-JsonFile $publicPath ([ordered]@{ state = $State; note = $Note; at = (Get-Date).ToUniversalTime().ToString('o', $inv) }) } catch { Write-UpdaterLog "status not written: $($_.Exception.Message)" }
+}
+
+function Save-Control { param($Control) Write-JsonFile $controlPath $Control }
+
+function Get-UtcTime {
+    param([string]$Text)
+    $t = [datetime]::MinValue
+    if ($Text -and [datetime]::TryParse($Text, $inv, [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t)) { return $t }
+    return $null
+}
+
+# -1, 0 or 1: KIT_VERSION strings compared as dotted integers.
+function Compare-KitVersion {
+    param([string]$A, [string]$B)
+    $pa = @(([string]$A).Split('.') | ForEach-Object { [long]$_ })
+    $pb = @(([string]$B).Split('.') | ForEach-Object { [long]$_ })
+    for ($i = 0; $i -lt [Math]::Max($pa.Count, $pb.Count); $i++) {
+        $x = 0; $y = 0
+        if ($i -lt $pa.Count) { $x = $pa[$i] }
+        if ($i -lt $pb.Count) { $y = $pb[$i] }
+        if ($x -lt $y) { return -1 }
+        if ($x -gt $y) { return 1 }
+    }
+    return 0
+}
+
+function Get-UptimeMinutes {
+    try { return ((Get-Date) - (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).TotalMinutes }
+    catch { $tick = [long][Environment]::TickCount; if ($tick -lt 0) { $tick += 4294967296 }; return $tick / 60000 }
+}
+
+# Idle = the station page reported 0 managers in the last 30 s, or has not reported for 5 minutes (status\page.json,
+# written by the watchdog from POST /page).
+function Test-Idle {
+    $page = Read-JsonFile (Join-Path $statusDir 'page.json')
+    $at = Get-UtcTime ([string](Get-Prop $page 'receivedAt' ''))
+    if ($null -eq $at) { return 'idle: the station page has never reported' }
+    $age = ((Get-Date).ToUniversalTime() - $at).TotalSeconds
+    if ($age -gt 300) { return ('idle: no report from the station page for {0} minutes' -f [int]($age / 60)) }
+    $managers = [int](Get-Prop $page 'managers' 1)
+    if (($managers -eq 0) -and ($age -le 30)) { return 'idle: no manager connected' }
+    return ''
+}
+
+function Invoke-Installer {
+    param([string]$Path, [string]$Why)
+    $out = Join-Path $statusDir 'updater-install.out'
+    $err = Join-Path $statusDir 'updater-install.err'
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Write-UpdaterLog "running $Path -FromSavedState ($Why)"
+    $p = Start-Process -FilePath $ps -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $Path), '-FromSavedState') -WindowStyle Hidden -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $null = $p.Handle   # keeps the process handle, without it ExitCode reads empty after the exit
+    if (-not $p.WaitForExit(20 * 60 * 1000)) { try { $p.Kill() } catch { }; Write-UpdaterLog 'installer still running after 20 minutes: stopped'; return -1 }
+    foreach ($f in $out, $err) {
+        if (Test-Path -LiteralPath $f) {
+            foreach ($line in @(Get-Content -LiteralPath $f -Tail 15 -ErrorAction SilentlyContinue)) { if ("$line".Trim()) { Write-UpdaterLog ("  | " + $line) } }
+        }
+    }
+    Write-UpdaterLog "installer exit code $($p.ExitCode)"
+    return $p.ExitCode
+}
+
+# The kiosk shell (StationKioskTick.exe) and the Volume task start the new watchdog within a minute. The browser keeps running.
+function Restart-Watchdog {
+    $n = 0
+    foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
+        if ($p.CommandLine -and ($p.CommandLine -match 'StationKiosk\\Watchdog\.ps1')) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $n++ } catch { } }
+    }
+    Write-UpdaterLog "watchdog stopped ($n process(es)); the kiosk shell starts the new one within a minute"
+}
+
+# True when status\heartbeat.json shows a heartbeat sent by a watchdog of this kit version after $Since.
+function Wait-Heartbeat {
+    param([string]$Version, [datetime]$Since, [datetime]$Deadline)
+    while ($true) {
+        $hb = Read-JsonFile (Join-Path $statusDir 'heartbeat.json')
+        $at = Get-UtcTime ([string](Get-Prop $hb 'at' ''))
+        if (($null -ne $hb) -and ([string](Get-Prop $hb 'kit' '') -eq $Version) -and ($null -ne $at) -and ($at -gt $Since)) {
+            Write-UpdaterLog ("heartbeat from kit {0} at {1:o} ({2})" -f $Version, $at, [string](Get-Prop $hb 'result' ''))
+            return $true
+        }
+        if ((Get-Date).ToUniversalTime() -ge $Deadline) { return $false }
+        Start-Sleep -Seconds 15
+    }
+}
+
+function Complete-Pending {
+    param($Control, $State)
+    $pending = Get-Prop $Control 'pending'
+    $version = [string](Get-Prop $pending 'version' '')
+    $from = [string](Get-Prop $pending 'from' '')
+    $since = Get-UtcTime ([string](Get-Prop $pending 'appliedAt' ''))
+    if ($null -eq $since) { $since = (Get-Date).ToUniversalTime().AddMinutes(-10) }
+    $deadline = $since.AddMinutes(10)
+    $now = (Get-Date).ToUniversalTime()
+    if (($now -ge $deadline) -and ((Get-UptimeMinutes) -lt 15)) { $deadline = $now.AddMinutes(10) }   # rebooted during the wait
+    Write-UpdaterLog ("waiting for a heartbeat from kit {0} until {1:o}" -f $version, $deadline)
+    if (Wait-Heartbeat $version $since $deadline) {
+        $Control.pending = $null
+        Save-Control $Control
+        Write-UpdaterLog "kit $version confirmed"
+        Set-UpdaterStatus 'ok' ("kit {0} running (updated from {1})" -f $version, $from)
+        return
+    }
+    Write-UpdaterLog "no heartbeat from kit $version within 10 minutes: rolling back to the previous installer"
+    $note = "kit $version gave no heartbeat within 10 minutes; rolled back"
+    if (Test-Path -LiteralPath $previousInstaller) {
+        $code = Invoke-Installer $previousInstaller 'rollback'
+        Restart-Watchdog
+        $note += " (previous installer exit code $code)"
+    } else {
+        Write-UpdaterLog 'no previous installer kept: nothing to roll back to'
+        $note += ' (no previous installer kept)'
+    }
+    $Control.pending = $null
+    $Control.skip = [ordered]@{ version = $version; until = (Get-Date).ToUniversalTime().AddHours(24).ToString('o', $inv) }
+    Save-Control $Control
+    Set-UpdaterStatus 'rolled_back' ($note + '; not retried for 24 hours')
+}
+
+# ---------------------------------------------------------------- main
+$created = $false
+$mutex = New-Object System.Threading.Mutex($true, 'Global\StationKioskUpdater', [ref]$created)
+if (-not $created) { exit 0 }
+try {
+    $state = Read-JsonFile (Join-Path $dir 'state.json')
+    $installed = [string](Get-Prop $state 'KitVersion' '0')
+    $apiBase = ([string](Get-Prop $state 'ApiBase' '')).TrimEnd('/')
+    $control = Read-JsonFile $controlPath
+    if ($null -eq $control) { $control = [pscustomobject]@{ pending = $null; skip = $null } }
+    foreach ($n in 'pending', 'skip') { if (-not $control.PSObject.Properties[$n]) { $control | Add-Member -NotePropertyName $n -NotePropertyValue $null } }
+
+    if ($null -ne $control.pending) { Complete-Pending $control $state; exit 0 }
+    if (-not $apiBase) { Write-UpdaterLog 'no ApiBase in state.json: nothing to do'; Set-UpdaterStatus 'error' 'no ApiBase saved; run the installer with -ApiBase'; exit 0 }
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $release = $null
+    try { $release = Invoke-RestMethod -Uri "$apiBase/api/kiosk/release" -Method Get -TimeoutSec 30 -UseBasicParsing -Headers @{ Accept = 'application/json' } }
+    catch {
+        $code = 0
+        try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+        if ($code -eq 404) { Write-UpdaterLog 'no kit release published (404)'; Set-UpdaterStatus 'ok' "kit $installed; no release published"; exit 0 }
+        throw "release check failed: $($_.Exception.Message)"
+    }
+    $version = [string](Get-Prop $release 'version' '')
+    $sha = ([string](Get-Prop $release 'sha256' '')).ToLowerInvariant()
+    $signature = [string](Get-Prop $release 'signature' '')
+    if (($version -notmatch '^\d+(\.\d+){0,5}$') -or ($sha -notmatch '^[0-9a-f]{64}$') -or -not $signature) {
+        Write-UpdaterLog "release answer is malformed (version '$version')"; Set-UpdaterStatus 'verify_failed' 'release answer is malformed'; exit 0
+    }
+    if ((Compare-KitVersion $version $installed) -le 0) {
+        Write-UpdaterLog "kit $installed is current (release $version)"; Set-UpdaterStatus 'ok' "kit $installed is current"; exit 0
+    }
+    $skip = $control.skip
+    if (($null -ne $skip) -and ([string](Get-Prop $skip 'version' '') -eq $version)) {
+        $until = Get-UtcTime ([string](Get-Prop $skip 'until' ''))
+        if (($null -ne $until) -and ((Get-Date).ToUniversalTime() -lt $until)) {
+            Write-UpdaterLog ("kit {0} was rolled back; not retried before {1:o}" -f $version, $until)
+            Set-UpdaterStatus 'rolled_back' ("kit {0} was rolled back; kit {1} stays until {2:o}" -f $version, $installed, $until)
+            exit 0
+        }
+    }
+
+    # Download and verify: sha256 of the bytes, then the signature over "stationkiosk|<version>|<sha256>".
+    $url = "$apiBase/api/kiosk/release/installer"
+    $named = [string](Get-Prop $release 'url' '')
+    if ($named -and $named.StartsWith($apiBase + '/', [StringComparison]::OrdinalIgnoreCase)) { $url = $named }
+    Write-UpdaterLog "kit $version available (installed $installed): downloading $url"
+    $wc = New-Object System.Net.WebClient
+    $bytes = $wc.DownloadData($url)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $actual = -join ($sha256.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+    if ($actual -ne $sha) {
+        Write-UpdaterLog "sha256 mismatch for kit ${version}: release says $sha, download is $actual. Nothing changed."
+        Set-UpdaterStatus 'verify_failed' "kit $version download does not match its sha256"; exit 0
+    }
+    $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+    $rsa.FromXmlString($PublicKey)
+    $signed = $false
+    try { $signed = $rsa.VerifyData([System.Text.Encoding]::UTF8.GetBytes("stationkiosk|$version|$sha"), 'SHA256', [Convert]::FromBase64String($signature)) } catch { $signed = $false }
+    if (-not $signed) {
+        Write-UpdaterLog "signature check failed for kit $version. Nothing changed."
+        Set-UpdaterStatus 'verify_failed' "kit $version signature is not valid"; exit 0
+    }
+    Write-UpdaterLog "kit $version verified (sha256 and signature)"
+
+    # Apply only while idle, or in the first 10 minutes after boot. Wait up to 25 minutes in this run.
+    $waitUntil = (Get-Date).AddMinutes(25)
+    $why = ''
+    $logged = $false
+    while ($true) {
+        if ((Get-UptimeMinutes) -lt 10) { $why = 'within 10 minutes after boot'; break }
+        $why = Test-Idle
+        if ($why) { break }
+        if ((Get-Date) -ge $waitUntil) { break }
+        if (-not $logged) { Write-UpdaterLog 'a manager is connected: waiting for the station to be idle'; $logged = $true }
+        Start-Sleep -Seconds 30
+    }
+    if (-not $why) {
+        Write-UpdaterLog "station not idle for 25 minutes: kit $version left for the next run"
+        Set-UpdaterStatus 'ok' "kit $installed; kit $version waits for no manager connected"
+        exit 0
+    }
+    Write-UpdaterLog "applying kit $version ($why)"
+
+    foreach ($d in (Split-Path -Parent $previousInstaller), (Split-Path -Parent $stagedInstaller)) {
+        if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d -Force) }
+    }
+    [System.IO.File]::WriteAllBytes($stagedInstaller, $bytes)
+    if (Test-Path -LiteralPath $currentInstaller) { Copy-Item -LiteralPath $currentInstaller -Destination $previousInstaller -Force; Write-UpdaterLog "kept kit $installed as previous\Install-StationKiosk.ps1" }
+    else { Write-UpdaterLog 'no current installer copy found: a rollback will not be possible' }
+    $appliedAt = (Get-Date).ToUniversalTime()
+    $control.pending = [ordered]@{ version = $version; from = $installed; appliedAt = $appliedAt.ToString('o', $inv) }
+    Save-Control $control
+    Set-UpdaterStatus 'applying' "installing kit $version (from $installed)"
+    [void](Invoke-Installer $stagedInstaller "update to $version")
+    Restart-Watchdog
+    $control = Read-JsonFile $controlPath
+    Complete-Pending $control $state
+} catch {
+    Write-UpdaterLog ("error: " + $_.Exception.Message)
+    Set-UpdaterStatus 'error' $_.Exception.Message
+} finally {
+    try { $mutex.ReleaseMutex() } catch { }
+}
+'@
+
 # ------------------------------------------------------------------ building blocks
 
 function Get-MeshService {
@@ -1341,6 +2393,32 @@ if (-not $StationUrl -and $savedState -and $savedState.PSObject.Properties['Stat
 if (-not $PSBoundParameters.ContainsKey('KioskUser') -and $savedState -and $savedState.PSObject.Properties['KioskUser'] -and $savedState.KioskUser) {
     $KioskUser = [string]$savedState.KioskUser
 }
+if (-not $ApiBase -and $savedState -and $savedState.PSObject.Properties['ApiBase'] -and $savedState.ApiBase) {
+    $ApiBase = [string]$savedState.ApiBase
+    Write-Log 'No -ApiBase given: using the API base saved by the previous install.'
+}
+if ($FromSavedState) {
+    if (-not $savedState) { Write-Log '-FromSavedState: no previous install on this PC (state.json missing or unreadable). Nothing changed.' 'ERROR'; exit 2 }
+    # parameter -> state.json property. Only parameters not given on the command line are taken.
+    $fromState = [ordered]@{
+        Browser = 'Browser'; Volume = 'Volume'; MicVolume = 'MicVolume'; MeshServiceName = 'MeshServiceName'
+        ActiveHoursStart = 'ActiveHoursStart'; ActiveHoursEnd = 'ActiveHoursEnd'; ShutdownAt = 'ShutdownAt'
+        LockInput = 'InputLocked'; KeepBluetooth = 'KeepBluetooth'; AllowRemovableStorage = 'AllowRemovableStorage'
+    }
+    $taken = New-Object System.Collections.ArrayList
+    foreach ($param in $fromState.Keys) {
+        if ($PSBoundParameters.ContainsKey($param)) { continue }
+        $p = $savedState.PSObject.Properties[$fromState[$param]]
+        if (-not $p -or $null -eq $p.Value) { continue }
+        try {
+            if (@('LockInput', 'KeepBluetooth', 'AllowRemovableStorage') -contains $param) { Set-Variable -Name $param -Value ([switch][bool]$p.Value) }
+            else { Set-Variable -Name $param -Value $p.Value }
+            [void]$taken.Add(('{0}={1}' -f $param, $p.Value))
+        } catch { Write-Log "Saved $param value '$($p.Value)' not usable, default kept: $($_.Exception.Message)" 'WARN' }
+    }
+    if ($LockInput -and -not $PSBoundParameters.ContainsKey('SkipInputLock')) { $SkipInputLock = $false }
+    Write-Log ('Settings from the previous install: {0}' -f ($taken -join ', '))
+}
 if ($KioskUser -ieq $env:USERNAME) { Write-Log 'The kiosk user must not be the account running this script.' 'ERROR'; exit 2 }
 if (-not $StationUrl) { Write-Log '-StationUrl is required on the first install of this PC (no previous install found).' 'ERROR'; exit 2 }
 $uri = $null
@@ -1350,6 +2428,13 @@ if (-not [Uri]::TryCreate($StationUrl, [UriKind]::Absolute, [ref]$uri) -or $uri.
 $origin = $uri.GetLeftPart([UriPartial]::Authority)
 $maskedUrl = Get-MaskedUrl $uri
 Write-Log "Station origin: $origin   URL: $maskedUrl"
+if (-not $ApiBase) { Write-Log '-ApiBase (the ScreensPizza address, https://...) is required the first time this kit version is installed on a PC. Nothing changed.' 'ERROR'; exit 2 }
+$apiUri = $null
+if (-not [Uri]::TryCreate($ApiBase, [UriKind]::Absolute, [ref]$apiUri) -or $apiUri.Scheme -ne 'https' -or $apiUri.Query -or $ApiBase -match '[\s"''`]') {
+    Write-Log 'ApiBase must be an absolute https:// URL without query, spaces or quotes. Nothing changed.' 'ERROR'; exit 2
+}
+$ApiBase = $apiUri.GetLeftPart([UriPartial]::Path).TrimEnd('/')
+Write-Log "Kit version: $KIT_VERSION   API base: $ApiBase"
 
 $os = Get-CimInstance -ClassName Win32_OperatingSystem
 Write-Log "OS: $($os.Caption) build $($os.BuildNumber)"
@@ -1380,6 +2465,13 @@ $script:State.StationUrl = $StationUrl
 $script:State.Volume = $Volume
 $script:State.MicVolume = $MicVolume
 $script:State.MeshServiceName = $meshName
+$script:State.KitVersion = $KIT_VERSION
+$script:State.ApiBase = $ApiBase
+# Kept so -FromSavedState (updater, one-time MeshCentral command) can repeat this install exactly.
+$script:State.ActiveHoursStart = $ActiveHoursStart
+$script:State.ActiveHoursEnd = $ActiveHoursEnd
+$script:State.KeepBluetooth = [bool]$KeepBluetooth
+$script:State.AllowRemovableStorage = [bool]$AllowRemovableStorage
 
 if ($Browser -eq 'Edge') {
     # NOT Edge's own kiosk mode (--kiosk --edge-kiosk-type=...): that runs InPrivate, and the
@@ -1396,13 +2488,25 @@ if ($Browser -eq 'Edge') {
 }
 
 # ---- 1. files
-Invoke-Step 'Kit files (watchdog, volume helper, config)' {
-    if ($script:DryRun) { Write-Log "write $script:WatchdogFile, $script:GuardFile, $script:ConfigFile, compile $script:TickExe" 'WHATIF'; return }
+Invoke-Step "Kit files (kit ${KIT_VERSION}: watchdog, updater, volume helper, config)" {
+    if ($script:DryRun) {
+        Write-Log "write $script:WatchdogFile, $script:GuardFile, $script:UpdaterFile, $script:ConfigFile (kit $KIT_VERSION), copy this installer to $script:InstallerCopy, compile $script:TickExe" 'WHATIF'
+        return
+    }
     $utf8 = New-Object System.Text.UTF8Encoding($true)
+    $oldWatchdog = ''
+    if (Test-Path -LiteralPath $script:WatchdogFile) { try { $oldWatchdog = [System.IO.File]::ReadAllText($script:WatchdogFile) } catch { } }
+    $script:WatchdogChanged = ($oldWatchdog -cne $WatchdogSource)
     [System.IO.File]::WriteAllText($script:WatchdogFile, $WatchdogSource, $utf8)
     [System.IO.File]::WriteAllText($script:GuardFile, $GuardSource, $utf8)
-    $cfg = [ordered]@{ StationUrl = $StationUrl; BrowserPath = $browserPath; BrowserArgs = $browserArgs; Volume = $Volume; MicVolume = $MicVolume }
+    [System.IO.File]::WriteAllText($script:UpdaterFile, $UpdaterSource, $utf8)
+    $cfg = [ordered]@{ StationUrl = $StationUrl; BrowserPath = $browserPath; BrowserArgs = $browserArgs; Volume = $Volume; MicVolume = $MicVolume; KitVersion = $KIT_VERSION; ApiBase = $ApiBase }
     [System.IO.File]::WriteAllText($script:ConfigFile, ($cfg | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    # A copy of this installer: the updater keeps it as previous\Install-StationKiosk.ps1 to roll back to.
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        $self = [System.IO.Path]::GetFullPath($PSCommandPath)
+        if ($self -ne [System.IO.Path]::GetFullPath($script:InstallerCopy)) { Copy-Item -LiteralPath $self -Destination $script:InstallerCopy -Force }
+    } else { Write-Log 'This installer was not started from a file: no copy kept for a later rollback.' 'WARN' }
 
     $tmp = Join-Path $script:Dir ('tick-{0}.exe' -f ([Guid]::NewGuid().ToString('N')))
     Add-Type -TypeDefinition $TickSource -OutputAssembly $tmp -OutputType WindowsApplication -ErrorAction Stop
@@ -1536,10 +2640,34 @@ Invoke-Step 'Browser policies (Edge and Chrome, machine level)' {
         foreach ($name in $t.Extra.Keys) { Set-Reg HKLM $t.Root $name $t.Extra[$name] 'DWord' 'Browser' }
         # WindowManagementAllowedForUrls: lets the station page read the attached monitors
         # (getScreenDetails) without a prompt, so it can report an unplugged or swapped monitor.
-        foreach ($list in 'VideoCaptureAllowedUrls', 'AudioCaptureAllowedUrls', 'AutoplayAllowlist', 'WindowManagementAllowedForUrls') {
+        # LocalNetworkAccessAllowedForUrls: the station page reads the watchdog's facts on http://127.0.0.1:47613/
+        # without a local network access prompt.
+        foreach ($list in 'VideoCaptureAllowedUrls', 'AudioCaptureAllowedUrls', 'AutoplayAllowlist', 'WindowManagementAllowedForUrls', 'LocalNetworkAccessAllowedForUrls') {
             Add-RegListValue HKLM ("{0}\{1}" -f $t.Root, $list) $origin 'Browser'
         }
     }
+}
+
+# ---- 5b. URL reservation so the watchdog (kiosk user, not an administrator) may serve http://127.0.0.1:47613/
+Invoke-Step "Local facts endpoint: URL reservation $($script:FactsUrl) for the kiosk user" {
+    $account = "$env:COMPUTERNAME\$KioskUser"
+    if ($script:DryRun) { Write-Log "netsh http add urlacl url=$($script:FactsUrl) user=$account" 'WHATIF'; return }
+    $show = Invoke-Native 'netsh.exe' ('http show urlacl url={0}' -f $script:FactsUrl)
+    $exists = $show.Output -match [regex]::Escape($script:FactsUrl)
+    if ($exists -and ($show.Output -match ('\\' + [regex]::Escape($KioskUser) + '(\s|$)'))) {
+        Write-Log "URL reservation already there for $account"
+    } else {
+        if ($exists) {
+            Write-Log "URL reservation $($script:FactsUrl) exists for another account: replaced" 'WARN'
+            [void](Invoke-Native 'netsh.exe' ('http delete urlacl url={0}' -f $script:FactsUrl))
+        }
+        $r = Invoke-Native 'netsh.exe' ('http add urlacl url={0} user="{1}"' -f $script:FactsUrl, $account)
+        if ($r.ExitCode -ne 0) { throw "netsh http add urlacl failed ($($r.ExitCode)): $($r.Output)" }
+        Write-Log "URL reservation added for $account"
+    }
+    # Restore record: the uninstaller deletes the reservation.
+    $script:State.UrlAcl = $script:FactsUrl
+    Save-State
 }
 
 # ---- 6. machine policies: power, lock screen, first-logon prompts, Windows Update
@@ -1587,8 +2715,8 @@ Invoke-Step 'Machine policies (power buttons, never sleep, no lock screen, updat
 }
 
 # ---- 7. scheduled tasks
-Invoke-Step 'Scheduled tasks (volume every minute in the kiosk session, MeshAgent guard as SYSTEM, nightly shutdown)' {
-    if ($script:DryRun) { Write-Log "register tasks $($script:TaskPath)Volume, $($script:TaskPath)MeshGuard and $($script:TaskPath)NightlyShutdown ($ShutdownAt)" 'WHATIF'; return }
+Invoke-Step 'Scheduled tasks (volume every minute in the kiosk session, MeshAgent guard and kit updater as SYSTEM, nightly shutdown)' {
+    if ($script:DryRun) { Write-Log "register tasks $($script:TaskPath)Volume, $($script:TaskPath)MeshGuard, $($script:TaskPath)Updater and $($script:TaskPath)NightlyShutdown ($ShutdownAt)" 'WHATIF'; return }
     if (-not (Test-Path -LiteralPath $script:TickExe)) { throw 'Volume helper was not compiled.' }
     $account = "$env:COMPUTERNAME\$KioskUser"
     $everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 1)
@@ -1610,7 +2738,23 @@ Invoke-Step 'Scheduled tasks (volume every minute in the kiosk session, MeshAgen
     # and daylight saving). Deliberately NOT StartWhenAvailable: a PC that was off at that time must
     # not shut down right after staff switch it on. The 60 s warning lets the browser close and leave
     # the video call cleanly before Windows forces what is left.
-    $names = @('Volume', 'MeshGuard')
+    $names = @('Volume', 'MeshGuard', 'Updater')
+
+    # Kit updater: 2 minutes after startup, then every hour at a minute picked at random per PC (spreads the
+    # release checks). When the updater itself started this install, its task is running: it is left as it is.
+    $existingUpdater = Get-ScheduledTask -TaskName 'Updater' -TaskPath $script:TaskPath -ErrorAction SilentlyContinue
+    if ($existingUpdater -and ($existingUpdater.State -eq 'Running')) {
+        Write-Log 'Updater task is running (it started this install): its registration is left as it is.'
+    } else {
+        $uBoot = New-ScheduledTaskTrigger -AtStartup
+        $uBoot.Delay = 'PT2M'
+        $uHourly = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes((Get-Random -Minimum 0 -Maximum 60)) -RepetitionInterval (New-TimeSpan -Hours 1)
+        $uAction = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $script:UpdaterFile)
+        $uSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 55)
+        $uTask = New-ScheduledTask -Action $uAction -Trigger @($uBoot, $uHourly) -Principal $gPrin -Settings $uSet -Description 'StationKiosk: install a newer signed kit release while the station is idle; roll back if it does not report'
+        [void](Register-ScheduledTask -TaskName 'Updater' -TaskPath $script:TaskPath -InputObject $uTask -Force)
+    }
+
     if ($ShutdownAt) {
         $at = [datetime]::ParseExact($ShutdownAt.PadLeft(5, '0'), 'HH:mm', [Globalization.CultureInfo]::InvariantCulture)
         $nightly = New-ScheduledTaskTrigger -Daily -At $at
@@ -1701,10 +2845,21 @@ if ($SkipInputLock) {
 
 Save-State
 
+# ---- a running watchdog keeps its old code: stop it when Watchdog.ps1 changed. The kiosk shell starts the new
+# one within a minute; the browser and the call keep running.
+if ((-not $script:DryRun) -and $script:WatchdogChanged -and (-not $Reboot)) {
+    $stopped = 0
+    foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)) {
+        if ($p.CommandLine -and ($p.CommandLine -match 'StationKiosk\\Watchdog\.ps1')) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $stopped++ } catch { } }
+    }
+    if ($stopped -gt 0) { Write-Log "Watchdog.ps1 changed: running watchdog stopped ($stopped); the kiosk shell starts the new one within a minute." }
+}
+
 # ---- summary
 Write-Host ''
 Write-Host '================ StationKiosk summary ================'
 foreach ($s in $script:Summary) { Write-Host $s }
+Write-Host ("Kit version    : {0}   API base: {1}" -f $KIT_VERSION, $ApiBase)
 Write-Host ("Kiosk user     : {0}" -f $KioskUser)
 Write-Host ("Browser        : {0}" -f $browserPath)
 Write-Host ("Station URL    : {0}" -f $maskedUrl)

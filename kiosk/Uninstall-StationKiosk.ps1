@@ -384,15 +384,27 @@ Invoke-Step 'Power: hibernate setting' {
     Write-Log 'Sleep and display timeouts set by powercfg /change stay at "never". Change them in Settings if this PC gets another use.'
 }
 
+Invoke-Step 'Remove the URL reservation of the local facts endpoint' {
+    $url = [string](Get-Prop $state 'UrlAcl' '')
+    if (-not $url) { Write-Log 'No URL reservation recorded.'; return }
+    if ($script:DryRun) { Write-Log "netsh http delete urlacl url=$url" 'WHATIF'; return }
+    $r = Invoke-Native 'netsh.exe' ('http delete urlacl url={0}' -f $url)
+    if ($r.ExitCode -eq 0) { Write-Log "URL reservation $url removed." }
+    elseif ($r.Output -match [regex]::Escape($url) -or $r.ExitCode -eq 2) { Write-Log "URL reservation $url was not there." }
+    else { Write-Log "netsh http delete urlacl url=$url -> $($r.ExitCode) $($r.Output)" 'WARN' }
+}
+
 Invoke-Step 'Remove kit files' {
     if ($script:DryRun) { Write-Log "delete kit files in $script:Dir (the log is kept)" 'WHATIF'; return }
-    foreach ($f in 'Watchdog.ps1', 'MeshGuard.ps1', 'StationKioskTick.exe', 'kiosk.json', 'meshguard.log') {
+    foreach ($f in 'Watchdog.ps1', 'MeshGuard.ps1', 'Updater.ps1', 'Install-StationKiosk.ps1', 'updater-state.json', 'StationKioskTick.exe', 'kiosk.json', 'meshguard.log') {
         $p = Join-Path $script:Dir $f
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
     }
     Get-ChildItem -LiteralPath $script:Dir -Filter '*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-    $statusDir = Join-Path $script:Dir 'status'
-    if (Test-Path -LiteralPath $statusDir) { Remove-Item -LiteralPath $statusDir -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($d in 'status', 'previous', 'staging') {
+        $p = Join-Path $script:Dir $d
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     if ($script:Errors -eq 0) {
         Move-Item -LiteralPath $script:StateFile -Destination (Join-Path $script:Dir ('state.removed-{0}.json' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))) -Force
     } else {

@@ -104,6 +104,76 @@ if ($shutdownAt) {
 } elseif ($nightly) { Report 'WARN' 'A nightly shutdown task exists but the install did not ask for one' }
 else { Report 'INFO' 'No nightly shutdown configured' }
 
+# ---- kit version, updater, local facts endpoint, heartbeat
+$kit = [string](Get-Prop $state 'KitVersion' '')
+$kioskCfg = $null
+$cfgFile = Join-Path $Dir 'kiosk.json'
+if (Test-Path -LiteralPath $cfgFile) { try { $kioskCfg = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json } catch { } }
+$cfgKit = [string](Get-Prop $kioskCfg 'KitVersion' '')
+Check (($kit -ne '') -and ($kit -eq $cfgKit)) 'Kit version recorded (state.json and kiosk.json agree)' $(if ($kit) { "state $kit, kiosk.json $cfgKit" } else { 'no KitVersion: installed with a kit older than the self-updating one' })
+$apiBase = [string](Get-Prop $state 'ApiBase' '')
+Check ($apiBase -ne '') 'ScreensPizza API base saved (heartbeat and updates)' $apiBase
+Check (Test-Path -LiteralPath (Join-Path $Dir 'Install-StationKiosk.ps1')) 'Copy of the installed kit kept (used for a rollback)'
+$updTask = Get-ScheduledTask -TaskPath '\StationKiosk\' -TaskName 'Updater' -ErrorAction SilentlyContinue
+Check ($null -ne $updTask) 'Scheduled task \StationKiosk\Updater exists' $(if ($updTask) { "state $($updTask.State)" } else { '' })
+if ($updTask) {
+    $info = Get-ScheduledTaskInfo -InputObject $updTask -ErrorAction SilentlyContinue
+    if ($info) { Report 'INFO' 'Updater task' ("last run {0}, result {1}, next run {2}" -f $info.LastRunTime, $info.LastTaskResult, $info.NextRunTime) }
+}
+$upd = $null
+$updFile = Join-Path $Dir 'status\updater.json'
+if (Test-Path -LiteralPath $updFile) { try { $upd = Get-Content -LiteralPath $updFile -Raw | ConvertFrom-Json } catch { } }
+if ($null -eq $upd) { Report 'WARN' 'Updater has not reported yet' 'status\updater.json missing (it runs 2 minutes after startup, then every hour)' }
+else {
+    $us = [string](Get-Prop $upd 'state' '')
+    $line = "{0}: {1} ({2})" -f $us, [string](Get-Prop $upd 'note' ''), [string](Get-Prop $upd 'at' '')
+    if (@('verify_failed', 'error', 'rolled_back') -contains $us) { Report 'WARN' 'Updater state' $line } else { Report 'PASS' 'Updater state' $line }
+}
+$updLog = Join-Path $Dir 'status\updater.log'
+if (Test-Path -LiteralPath $updLog) { foreach ($l in @(Get-Content -LiteralPath $updLog -Tail 3 -ErrorAction SilentlyContinue)) { Write-Host "        $l" } }
+
+$acl = ''
+try { $psi = New-Object System.Diagnostics.ProcessStartInfo('netsh.exe', 'http show urlacl url=http://127.0.0.1:47613/'); $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true; $pr = [System.Diagnostics.Process]::Start($psi); $acl = $pr.StandardOutput.ReadToEnd(); $pr.WaitForExit() } catch { }
+Check (($acl -match '127\.0\.0\.1:47613') -and ($acl -match ('\\' + [regex]::Escape($KioskUser) + '(\s|$)'))) 'URL reservation http://127.0.0.1:47613/ for the kiosk user'
+
+$factsJson = $null
+try {
+    $req = [System.Net.HttpWebRequest]::Create('http://127.0.0.1:47613/facts')
+    $req.Timeout = 5000
+    $resp = $req.GetResponse()
+    $factsJson = (New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd()
+    $pna = $resp.Headers['Access-Control-Allow-Private-Network']
+    $acao = $resp.Headers['Access-Control-Allow-Origin']
+    $resp.Close()
+    Check (($pna -eq 'true') -and ($acao -eq $origin)) 'Local facts endpoint answers with the station origin and the private network header' "Allow-Origin $acao"
+} catch { Report 'FAIL' 'Local facts endpoint http://127.0.0.1:47613/facts answers' ("{0} (see status\watchdog.log: 'facts endpoint')" -f $_.Exception.Message) }
+if ($factsJson) {
+    try {
+        $facts = $factsJson | ConvertFrom-Json
+        Check ([string](Get-Prop $facts 'kit' '') -eq $kit) 'Watchdog runs the installed kit version' ("facts say {0}, installed {1}" -f (Get-Prop $facts 'kit' ''), $kit)
+        $d = Get-Prop $facts 'display'
+        Report 'INFO' 'Facts: display' ("front {0}, full screen {1}, monitors {2}, display on {3}" -f (Get-Prop $d 'front'), (Get-Prop $d 'fullscreen'), (Get-Prop $d 'monitors'), (Get-Prop $d 'displayOn' 'unknown'))
+        foreach ($s in @(Get-Prop $facts 'speakers' @())) { Report 'INFO' 'Facts: speaker' ("{0}{1}, level {2}, muted {3}, peak {4}" -f (Get-Prop $s 'name'), $(if (Get-Prop $s 'default' $false) { ' (default)' } else { '' }), (Get-Prop $s 'level'), (Get-Prop $s 'muted'), (Get-Prop $s 'peak')) }
+        $m = Get-Prop $facts 'mic'
+        Report 'INFO' 'Facts: microphone' ("{0}, present {1}, muted {2}, peak {3}, exactly 0 for {4} s" -f (Get-Prop $m 'name'), (Get-Prop $m 'present'), (Get-Prop $m 'muted'), (Get-Prop $m 'peak'), (Get-Prop $m 'zeroFor'))
+    } catch { Report 'FAIL' 'Local facts endpoint returns JSON' $_.Exception.Message }
+}
+
+$hb = $null
+$hbFile = Join-Path $Dir 'status\heartbeat.json'
+if (Test-Path -LiteralPath $hbFile) { try { $hb = Get-Content -LiteralPath $hbFile -Raw | ConvertFrom-Json } catch { } }
+if ($null -eq $hb) { Report 'FAIL' 'Heartbeat to ScreensPizza' 'status\heartbeat.json missing: the watchdog has not sent one' }
+else {
+    $hbAge = ((Get-Date) - (Get-Item -LiteralPath $hbFile).LastWriteTime).TotalMinutes
+    $hbStatus = [int](Get-Prop $hb 'status' 0)
+    Check (($hbAge -lt 3) -and ($hbStatus -ge 200) -and ($hbStatus -lt 300)) 'Heartbeat sent and accepted within the last 3 minutes' ("{0:N1} minutes ago, {1}, kit {2}" -f $hbAge, [string](Get-Prop $hb 'result' ''), [string](Get-Prop $hb 'kit' ''))
+}
+$page = $null
+$pageFile = Join-Path $Dir 'status\page.json'
+if (Test-Path -LiteralPath $pageFile) { try { $page = Get-Content -LiteralPath $pageFile -Raw | ConvertFrom-Json } catch { } }
+if ($null -eq $page) { Report 'WARN' 'Station page has not reported to the watchdog (POST /page)' 'status\page.json missing: the updater treats the station as idle' }
+else { Report 'INFO' 'Station page report' ("{0} manager(s) connected, received {1}" -f (Get-Prop $page 'managers'), (Get-Prop $page 'receivedAt')) }
+
 # ---- kiosk user and autologon
 $user = Get-LocalUser -Name $KioskUser -ErrorAction SilentlyContinue
 Check ($user -and $user.Enabled) "Kiosk user '$KioskUser' exists and is enabled"
@@ -157,6 +227,7 @@ if ($origin) {
     Check (Test-RegListContains $HKLM "$polRoot\VideoCaptureAllowedUrls" $origin) 'Policy: camera allowed for the station origin without a prompt' 'VideoCaptureAllowedUrls'
     Check (Test-RegListContains $HKLM "$polRoot\AudioCaptureAllowedUrls" $origin) 'Policy: microphone allowed for the station origin without a prompt' 'AudioCaptureAllowedUrls'
     Check (Test-RegListContains $HKLM "$polRoot\AutoplayAllowlist" $origin) 'Policy: autoplay with sound allowed for the station origin' 'AutoplayAllowlist'
+    Check (Test-RegListContains $HKLM "$polRoot\LocalNetworkAccessAllowedForUrls" $origin) 'Policy: the station origin may read the local facts endpoint without a prompt' 'LocalNetworkAccessAllowedForUrls'
 }
 $expected = [ordered]@{ AutoplayAllowed = 1; DeveloperToolsAvailability = 2; PrintingEnabled = 0; DownloadRestrictions = 3; DefaultNotificationsSetting = 2; PasswordManagerEnabled = 0; TranslateEnabled = 0 }
 if ($browser -eq 'Edge') { $expected['HideFirstRunExperience'] = 1; $expected['HideRestoreDialogEnabled'] = 1 }
