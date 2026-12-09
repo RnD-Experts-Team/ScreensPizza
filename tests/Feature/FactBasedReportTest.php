@@ -164,6 +164,46 @@ class FactBasedReportTest extends TestCase
         $this->assertSame(30 * 60, $screen['present']);
     }
 
+    public function test_a_station_still_on_the_old_page_takes_nothing_away(): void
+    {
+        // Online all hour, but no st_video or st_talk from this station all day: the old page.
+        $this->manager(1200);
+        $this->saw('st_online', null, 0, 60);
+
+        $user = $this->report()['users'][0];
+        $this->assertSame(3600, $user['present']);
+        $this->assertSame(0, $user['present_blocked']);
+        $this->assertSame(1200, $user['talking']);
+
+        $boots = $this->getJson('/api/usage/boots-on-the-ground?'.$this->query(), $this->headers())->assertOk()->json();
+        $this->assertSame(3600, $boots['totals']['present']);
+        $this->assertSame(1200, $boots['totals']['talking']);
+    }
+
+    public function test_a_station_that_reported_facts_that_day_proves_missing_video(): void
+    {
+        User::factory()->create(['id' => 43, 'name' => 'Omar Manager']);
+        $other = fn (Carbon $at) => ScreenUsageSegment::create([
+            'id' => (string) Str::ulid(), 'store_id' => 7, 'station_id' => $this->station->id, 'user_id' => 43, 'user_name' => 'Omar Manager',
+            'kind' => 'st_video', 'state' => 'receiving', 'surface' => 'station', 'talking_seconds' => 0,
+            'started_at' => $at, 'ended_at' => $at->copy()->addMinutes(5),
+        ]);
+        $this->manager(1200);
+        $this->saw('st_online', null, 0, 60);
+
+        // Another manager's video arrived there the day before: not this day, still the old way.
+        $other(Carbon::parse('2026-12-01 18:00:00', 'UTC'));
+        $this->assertSame(3600, $this->report()['users'][0]['present']);
+
+        // Earlier the same day (in the stores' clock): the station runs the new page, so no
+        // video for this manager is a proven fault, and no voice arrived.
+        $other(Carbon::parse('2026-12-02 13:00:00', 'UTC'));
+        $user = $this->report()['users'][0];
+        $this->assertSame(0, $user['present']);
+        $this->assertSame(3600, $user['present_blocked']);
+        $this->assertSame(0, $user['talking']);
+    }
+
     public function test_every_consumer_counts_the_same(): void
     {
         $this->manager(1200);

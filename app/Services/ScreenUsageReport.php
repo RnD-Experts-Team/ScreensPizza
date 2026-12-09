@@ -280,8 +280,8 @@ class ScreenUsageReport
     /**
      * Face time, from factsFrom() on, that the station in the manager's main tile proved it did
      * not deliver: its page hidden, or the manager connected there with no video arriving. A
-     * station that sent nothing (no st_online) proves nothing, and time with no main tile has no
-     * station to prove it.
+     * station that sent nothing (no st_online, or st_online on a day it reported no facts:
+     * reportedOnline()) proves nothing, and time with no main tile has no station to prove it.
      *
      * @param  array{main?: array<int, list>, hidden?: array<int, list>, online?: array<int, list>, video?: array<int, list>}  $facts  station id => intervals
      */
@@ -300,7 +300,8 @@ class ScreenUsageReport
     /**
      * Talking from factsFrom() on. At each station it is the manager's voice arriving at speaking
      * level (st_talk) minus the time its speaker was proven silent (st_audio); where a station
-     * sent no st_online for the manager, the manager's own mic talking there counts instead,
+     * sent no st_online for the manager, or did on a day it reported no facts (reportedOnline(),
+     * the old page), the manager's own mic talking there counts instead,
      * spread evenly over its span. Stations are joined by moment, taking the most at each, so
      * Talk to All heard at five stations counts once. `talk` are [a, b, share of each second]
      * pieces, `unheard` the voice that arrived only where the speaker was silent, `heard` the
@@ -308,7 +309,7 @@ class ScreenUsageReport
      *
      * @param  array<int, list<array{0:int,1:int}>>  $talk  station id => st_talk
      * @param  array<int, array<string, list<array{0:int,1:int}>>>  $audio  station id => state => st_audio
-     * @param  array<int, list<array{0:int,1:int}>>  $online  station id => st_online
+     * @param  array<int, list<array{0:int,1:int}>>  $online  station id => reportedOnline()
      * @param  list<array{0:int,1:int,2:float|int,3:int|null}>  $spans  [a, b, talk, station] mic spans on the fact side
      * @return array{talk: list<array{0:int,1:int,2:float}>, unheard: list<array{0:int,1:int}>, heard: list<array{0:int,1:int}>}
      */
@@ -388,6 +389,66 @@ class ScreenUsageReport
         }
 
         return $sum;
+    }
+
+    /**
+     * The days, in the stores' clock, on which each station runs the fact-reporting page: it sent
+     * at least one st_talk or st_video row that day, for any manager. A station still on the old
+     * page never sends them, and its st_online alone must not take a manager's time away.
+     *
+     * @param  array<int>  $storeIds
+     * @return array<int, list<array{0:int,1:int}>>  station id => merged day intervals
+     */
+    private function reportingDays(array $storeIds, int $fromTs, int $toTs): array
+    {
+        if (self::factsFrom() === null || $toTs <= self::factsFrom()) {
+            return [];
+        }
+        $zone = new DateTimeZone(self::WORK_DAY_TIMEZONE);
+        $day = function (int $ts) use ($zone): array {
+            $start = (new DateTimeImmutable('@'.$ts))->setTimezone($zone)->setTime(0, 0);
+
+            return [$start->getTimestamp(), $start->modify('+1 day')->getTimestamp()];
+        };
+        // A day either side: the days the range touches are counted whole.
+        $lo = max($fromTs, self::factsFrom()) - 86400;
+        $hi = $toTs + 86400;
+
+        $out = [];
+        $query = ScreenUsageSegment::query()->toBase()
+            ->where('surface', ScreenUsageSegment::SURFACE_STATION)
+            ->whereIn('kind', ['st_talk', 'st_video'])
+            ->whereIn('store_id', $storeIds)
+            ->where('started_at', '<', Carbon::createFromTimestamp($hi, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp($lo, 'UTC'))
+            ->select(['station_id', 'started_at', 'ended_at']);
+        foreach ($query->cursor() as $r) {
+            // A row is at most a day long (witness()), so its first and last days cover it.
+            $out[(int) $r->station_id][] = $day(Carbon::parse($r->started_at, 'UTC')->getTimestamp());
+            $out[(int) $r->station_id][] = $day(max(Carbon::parse($r->ended_at, 'UTC')->getTimestamp() - 1, 0));
+        }
+
+        return array_map([$this, 'merge'], $out);
+    }
+
+    /**
+     * A manager's st_online, per station, only on the days the station reports facts
+     * (reportingDays()): the time its silence about video or voice proves something. Elsewhere
+     * the station counts as having sent nothing.
+     *
+     * @param  array<int, list<array{0:int,1:int}>>  $online  station id => st_online
+     * @param  array<int, list<array{0:int,1:int}>>  $reporting  reportingDays()
+     */
+    private function reportedOnline(array $online, array $reporting): array
+    {
+        $out = [];
+        foreach ($online as $station => $ivs) {
+            if (isset($reporting[$station])) {
+                $out[$station] = $this->intersect($this->merge($ivs), $reporting[$station]);
+            }
+        }
+
+        return $out;
     }
 
     /**
@@ -473,6 +534,7 @@ class ScreenUsageReport
         $utc = new DateTimeZone('UTC');
 
         $users = [];
+        $reporting = $this->reportingDays(array_keys($stores), $fromTs, $toTs);
         $query = ScreenUsageSegment::query()->toBase()
             ->whereIn('store_id', array_keys($stores))
             ->whereIn('user_id', array_keys($workDay['shifts']))
@@ -631,8 +693,9 @@ class ScreenUsageReport
                     $mains[] = [$a, $b, $station];
                 }
             }
+            $reported = $this->reportedOnline($u['st_online'], $reporting);
             $sets = $this->derive($this->withControls($u['lists'], $u['shown_by'], $u['off_by']),
-                ['main' => $this->mainTiles($mains), 'hidden' => $u['hidden_by'], 'online' => $u['st_online'], 'video' => $u['st_video']]);
+                ['main' => $this->mainTiles($mains), 'hidden' => $u['hidden_by'], 'online' => $reported, 'video' => $u['st_video']]);
             $t = fn (array $ivs) => $this->total($ivs);
 
             // Talking checked against the station it was said to: heard while its speaker was
@@ -652,7 +715,7 @@ class ScreenUsageReport
             $talkNet = max(0.0, $u['talking'] - $unheard - $unconfirmedTalk);
 
             // From factsFrom() on: what the stations heard arriving (factTalk()).
-            $facts = $this->factTalk($u['st_talk'], $u['st_audio'], $u['st_online'], $u['mic_facts']);
+            $facts = $this->factTalk($u['st_talk'], $u['st_audio'], $reported, $u['mic_facts']);
             $talkFacts = $this->shareTotal($facts['talk']);
             $heard += $t($facts['heard']);
             $unheard += $t($facts['unheard']);
@@ -680,7 +743,7 @@ class ScreenUsageReport
             if ($talkFacts > 0) {
                 foreach (array_keys($byStore) as $storeId) {
                     $byStore[$storeId]['talking'] += $this->shareTotal($this->storeFactTalk($storeId, $u['store_of'], $u['st_talk'],
-                        $u['st_audio'], $u['st_online'], $u['mic_facts'])['talk']);
+                        $u['st_audio'], $reported, $u['mic_facts'])['talk']);
                 }
             }
 
@@ -986,6 +1049,7 @@ class ScreenUsageReport
         $day = fn (int $ts) => $workDay['date'] ?? (new DateTimeImmutable('@'.$ts))->setTimezone($zone)->format('Y-m-d');
 
         $groups = [];
+        $reporting = $this->reportingDays(array_keys($stores), $fromTs, $toTs);
         $query = ScreenUsageSegment::query()->toBase()
             ->whereIn('store_id', array_keys($stores))
             ->where('started_at', '<', $to)
@@ -1105,8 +1169,9 @@ class ScreenUsageReport
 
         $rows = [];
         foreach ($groups as $g) {
+            $reported = $this->reportedOnline($g['st_online'], $reporting);
             $sets = $this->derive($this->withControls($g['lists'], $g['shown_by'], $g['off_by']),
-                ['main' => $this->mainTiles($g['mains']), 'hidden' => $g['hidden_by'], 'online' => $g['st_online'], 'video' => $g['st_video']]);
+                ['main' => $this->mainTiles($g['mains']), 'hidden' => $g['hidden_by'], 'online' => $reported, 'video' => $g['st_video']]);
             // The daily rows keep build()'s original columns, plus the blocked, unheard and unconfirmed time.
             unset($sets['mic_off'], $sets['unverified'], $sets['present_tab_hidden'], $sets['virtual_cam'], $sets['static_face'],
                 $sets['present_delivered']);
@@ -1121,7 +1186,7 @@ class ScreenUsageReport
                 return [$a, $b, $talk * max(0.0, 1 - $un - $uc), $talk * $un, $talk * $uc];
             }, $g['mic_spans']);
             // From factsFrom() on: what the stations heard arriving, and what only a silent speaker got.
-            $facts = $this->factTalk($g['st_talk'], $g['st_audio'], $g['st_online'], $g['mic_facts']);
+            $facts = $this->factTalk($g['st_talk'], $g['st_audio'], $reported, $g['mic_facts']);
             foreach ($facts['unheard'] as [$a, $b]) {
                 $spans[] = [$a, $b, 0, $b - $a, 0];
             }
