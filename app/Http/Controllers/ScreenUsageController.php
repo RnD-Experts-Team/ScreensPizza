@@ -7,6 +7,7 @@ use App\Models\Station;
 use App\Models\Store;
 use App\Services\ScreenUsageReport;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
 
@@ -145,6 +146,17 @@ class ScreenUsageController extends Controller
             ScreenControlEvent::insertOrIgnore($controls);
         }
 
+        // This push's moment on the clock its rows are stored in, as stations.last_witness_at
+        // (StationLinkController::witness()): the page sends this store's whole journal, its open
+        // segments ending at `sent_at`, so anything it sends later was opened after it. Never moved
+        // back by a push that arrives late, and not moved by a batch cut at the page's cap.
+        if (!in_array(count($data['segments']), StationLinkController::CAPPED_BATCH_SIZES, true)) {
+            $mark = Carbon::createFromTimestamp(isset($data['sent_at']) ? StationLinkController::seconds($data['sent_at']) + $skew : $now->getTimestamp(), 'UTC');
+            $key = ['user_id' => $userId, 'store_id' => $storeId];
+            DB::table('screen_usage_pushes')->insertOrIgnore($key + ['pushed_at' => $mark]);
+            DB::table('screen_usage_pushes')->where($key)->where('pushed_at', '<', $mark)->update(['pushed_at' => $mark]);
+        }
+
         return response()->noContent();
     }
 
@@ -215,21 +227,33 @@ class ScreenUsageController extends Controller
     private const SETTLE_RECENT_SECONDS = 120;
 
     /**
+     * `until` is held this far behind the push times, for the rows the pages date earlier than
+     * the moment they send them:
+     *  - a talk stretch closes 1.5 s after its last voiced sample, ending at that sample + 100 ms,
+     *    so a push can show it open up to 1.5 s longer than it ends;
+     *  - a talk stretch opens back-dated to the first voiced sample of its 500 ms window (0.4 s);
+     *  - video is judged over the last 2 s of decoded frames.
+     */
+    public const SETTLED_MARGIN_SECONDS = 5;
+
+    /**
      * The live counter's exact part: this person's numbers for their current shift (the report's
      * shift rules), counted by the report's own code up to `until`, the moment before which
      * everything has arrived. Null when they are not on a shift.
      *
-     * `until` is the earliest of: now; their own latest push (max updated_at of their rows); and,
-     * for every station they are connected to or were in the last 2 minutes, that station's
-     * latest witness push (stations.last_witness_at).
+     * `until` is the earliest of: now; this person's own latest push to every store they are
+     * connected at, or were in the last 2 minutes (screen_usage_pushes; else their latest push
+     * anywhere); and, for every station they are connected to or were in the last 2 minutes,
+     * that station's latest witness push (stations.last_witness_at); less SETTLED_MARGIN_SECONDS.
      *
-     * Why a station row older than `until` cannot arrive later: the station page sends its whole
-     * journal on every push, its open segments ending at the push moment, and last_witness_at is
-     * that moment on the clock the rows are stored in (StationLinkController::witness()). A row
-     * the station sends later is one it opened after that push, so it starts at or after the mark.
-     * Station rows filed under this person exist only while they are connected to that station,
-     * so a station that has not pushed during the connection holds `until` at the connection's
-     * start, not at its older mark.
+     * Why a row older than `until` cannot arrive later: each page sends its whole journal on
+     * every push, its open segments ending at the push moment, and the push time is that moment
+     * on the clock the rows are stored in (store(), StationLinkController::witness()), only moved
+     * forward, and only by a batch the page did not cut at its cap. A row sent later is one the
+     * page opened after that push, so it starts at or after it, less the back-dating the margin
+     * covers. Station rows filed under this person exist only while they are connected to that
+     * station, so a station that has not pushed during the connection holds `until` at the
+     * connection's start, not at its older mark.
      *
      * @return array{since:int, until:int, totals:array<string, int>}|null  times in ms
      */
@@ -241,19 +265,11 @@ class ScreenUsageController extends Controller
         }
         $since = $shift['start'];
         $until = $now;
-
-        // Rows are at most a day long (store(), StationLinkController::witness()): the index on
-        // (user_id, started_at) bounds both reads.
-        $pushed = ScreenUsageSegment::where('user_id', $userId)
-            ->where('surface', '!=', ScreenUsageSegment::SURFACE_STATION)
-            ->where('started_at', '>', Carbon::createFromTimestamp($since - 86400, 'UTC'))
-            ->where('ended_at', '>', Carbon::createFromTimestamp($since, 'UTC'))
-            ->max('updated_at');
-        if ($pushed !== null) {
-            $until = min($until, Carbon::parse($pushed, 'UTC')->getTimestamp());
-        }
+        $ts = fn ($at) => Carbon::parse($at, 'UTC')->getTimestamp();
 
         // Connected now or lately, as the manager saw it (session) or the station did (st_online).
+        // Rows are at most a day long (store(), StationLinkController::witness()): the index on
+        // (user_id, started_at) bounds the read.
         $recent = $now - self::SETTLE_RECENT_SECONDS;
         $connections = ScreenUsageSegment::query()->toBase()
             ->where('user_id', $userId)
@@ -261,19 +277,27 @@ class ScreenUsageController extends Controller
             ->whereNotNull('station_id')
             ->where('started_at', '>', Carbon::createFromTimestamp($recent - 86400, 'UTC'))
             ->where('ended_at', '>=', Carbon::createFromTimestamp($recent, 'UTC'))
-            ->groupBy('station_id')
-            ->selectRaw('station_id, MIN(started_at) as connected_at')
-            ->pluck('connected_at', 'station_id');
+            ->groupBy('station_id', 'store_id')
+            ->selectRaw('station_id, store_id, MIN(started_at) as connected_at')
+            ->get();
+
+        // This person's own pushes: to each store they are connected at (one that has not pushed
+        // holds `until` at the shift's start), or, connected nowhere, their latest one.
+        $pushes = DB::table('screen_usage_pushes')->where('user_id', $userId)->pluck('pushed_at', 'store_id');
         if ($connections->isNotEmpty()) {
-            $marks = Station::whereIn('id', $connections->keys())->pluck('last_witness_at', 'id');
-            foreach ($connections as $stationId => $connectedAt) {
-                $mark = $marks[$stationId] ?? null;
-                $hold = max(Carbon::parse($connectedAt, 'UTC')->getTimestamp(),
-                    $mark === null ? PHP_INT_MIN : Carbon::parse($mark, 'UTC')->getTimestamp());
-                $until = min($until, $hold);
+            foreach ($connections->pluck('store_id')->unique() as $storeId) {
+                $until = min($until, isset($pushes[$storeId]) ? $ts($pushes[$storeId]) : $since);
             }
+        } elseif ($pushes->isNotEmpty()) {
+            $until = min($until, $pushes->map($ts)->max());
         }
-        $until = max($since, $until);
+
+        foreach ($connections->groupBy('station_id') as $stationId => $rows) {
+            $marks ??= Station::whereIn('id', $connections->pluck('station_id')->unique())->pluck('last_witness_at', 'id');
+            $mark = $marks[$stationId] ?? null;
+            $until = min($until, max($ts($rows->min('connected_at')), $mark === null ? PHP_INT_MIN : $ts($mark)));
+        }
+        $until = max($since, $until - self::SETTLED_MARGIN_SECONDS);
 
         return [
             'since' => $since * 1000,
