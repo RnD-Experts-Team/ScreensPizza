@@ -75,8 +75,9 @@ class ScreenUsageController extends Controller
         // A bad row (station deleted meanwhile, clock skew) is skipped, not
         // fatal: failing the batch would make the browser resend it forever.
         foreach ($data['segments'] as $segment) {
-            $startedAt = Carbon::parse($segment['started_at'])->utc()->addSeconds($skew);
-            $endedAt = Carbon::parse($segment['ended_at'])->utc()->addSeconds($skew);
+            // Both ends to the nearest second, as the station's rows: flooring both could turn a short stretch into 0 s.
+            $startedAt = Carbon::createFromTimestamp(StationLinkController::seconds($segment['started_at']) + $skew, 'UTC');
+            $endedAt = Carbon::createFromTimestamp(StationLinkController::seconds($segment['ended_at']) + $skew, 'UTC');
             $duration = $startedAt->diffInSeconds($endedAt, false);
 
             // Nothing is back-filled: a row ending more than a week ago is not accepted (a
@@ -160,6 +161,8 @@ class ScreenUsageController extends Controller
      * `verify_from` and `facts_from` (ms or null) and the shift rules come from the report.
      * `reporting_days` (station id => [start, end) ms) are the days each station in the answer
      * reported facts (ScreenUsageReport::reportingDays()): elsewhere its st_online proves nothing.
+     * `settled` (see settled()) is the current shift counted by the report itself up to the moment
+     * everything has arrived, whatever [from, to) asks for: the live counter shows it as it is.
      */
     public function mine(Request $request, ScreenUsageReport $report)
     {
@@ -204,6 +207,78 @@ class ScreenUsageController extends Controller
                 'ended_at' => $s->ended_at->toIso8601String(),
                 'talking_seconds' => $s->talking_seconds,
             ])->values(),
+            'settled' => $this->settled($report, (int) $request->attributes->get('authz_user_id'), now()->getTimestamp()),
         ]);
+    }
+
+    /** A connection ended less than this long ago still holds the live counter back (see settled()). */
+    private const SETTLE_RECENT_SECONDS = 120;
+
+    /**
+     * The live counter's exact part: this person's numbers for their current shift (the report's
+     * shift rules), counted by the report's own code up to `until`, the moment before which
+     * everything has arrived. Null when they are not on a shift.
+     *
+     * `until` is the earliest of: now; their own latest push (max updated_at of their rows); and,
+     * for every station they are connected to or were in the last 2 minutes, that station's
+     * latest witness push (stations.last_witness_at).
+     *
+     * Why a station row older than `until` cannot arrive later: the station page sends its whole
+     * journal on every push, its open segments ending at the push moment, and last_witness_at is
+     * that moment on the clock the rows are stored in (StationLinkController::witness()). A row
+     * the station sends later is one it opened after that push, so it starts at or after the mark.
+     * Station rows filed under this person exist only while they are connected to that station,
+     * so a station that has not pushed during the connection holds `until` at the connection's
+     * start, not at its older mark.
+     *
+     * @return array{since:int, until:int, totals:array<string, int>}|null  times in ms
+     */
+    private function settled(ScreenUsageReport $report, int $userId, int $now): ?array
+    {
+        $shift = $report->currentShift($userId, $now);
+        if ($shift === null) {
+            return null;
+        }
+        $since = $shift['start'];
+        $until = $now;
+
+        // Rows are at most a day long (store(), StationLinkController::witness()): the index on
+        // (user_id, started_at) bounds both reads.
+        $pushed = ScreenUsageSegment::where('user_id', $userId)
+            ->where('surface', '!=', ScreenUsageSegment::SURFACE_STATION)
+            ->where('started_at', '>', Carbon::createFromTimestamp($since - 86400, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp($since, 'UTC'))
+            ->max('updated_at');
+        if ($pushed !== null) {
+            $until = min($until, Carbon::parse($pushed, 'UTC')->getTimestamp());
+        }
+
+        // Connected now or lately, as the manager saw it (session) or the station did (st_online).
+        $recent = $now - self::SETTLE_RECENT_SECONDS;
+        $connections = ScreenUsageSegment::query()->toBase()
+            ->where('user_id', $userId)
+            ->whereIn('kind', ['session', 'st_online'])
+            ->whereNotNull('station_id')
+            ->where('started_at', '>', Carbon::createFromTimestamp($recent - 86400, 'UTC'))
+            ->where('ended_at', '>=', Carbon::createFromTimestamp($recent, 'UTC'))
+            ->groupBy('station_id')
+            ->selectRaw('station_id, MIN(started_at) as connected_at')
+            ->pluck('connected_at', 'station_id');
+        if ($connections->isNotEmpty()) {
+            $marks = Station::whereIn('id', $connections->keys())->pluck('last_witness_at', 'id');
+            foreach ($connections as $stationId => $connectedAt) {
+                $mark = $marks[$stationId] ?? null;
+                $hold = max(Carbon::parse($connectedAt, 'UTC')->getTimestamp(),
+                    $mark === null ? PHP_INT_MIN : Carbon::parse($mark, 'UTC')->getTimestamp());
+                $until = min($until, $hold);
+            }
+        }
+        $until = max($since, $until);
+
+        return [
+            'since' => $since * 1000,
+            'until' => $until * 1000,
+            'totals' => $report->settledTotals($userId, $shift, $until),
+        ];
     }
 }
