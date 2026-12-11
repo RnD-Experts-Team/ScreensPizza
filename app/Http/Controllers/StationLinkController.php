@@ -178,8 +178,9 @@ class StationLinkController extends Controller
         $measured = [];
         $states = [];
         foreach ($data['segments'] as $segment) {
-            $a = Carbon::parse($segment['started_at'])->getTimestamp() + $skew;
-            $b = Carbon::parse($segment['ended_at'])->getTimestamp() + $skew;
+            // Both ends to the nearest second: flooring both could turn a short stretch into 0 s.
+            $a = self::seconds($segment['started_at']) + $skew;
+            $b = self::seconds($segment['ended_at']) + $skew;
             if ($b < $a || $b - $a > 86400 || $b > $latest || $b < $oldest) {
                 continue;
             }
@@ -272,7 +273,23 @@ class StationLinkController extends Controller
 
         Station::whereKey($station->id)->update(['last_seen_at' => $now]);
 
+        // The moment this push was made, on the clock its rows are stored in. The page sends its
+        // whole journal each time, the open segments ending at that moment (`sent_at`), so every
+        // row it sends later is one it opened after it: started at or after this mark (rounding
+        // to the nearest second keeps that order). GET /usage/mine counts only up to it.
+        // A push that arrives after a later one does not move the mark back.
+        $mark = Carbon::createFromTimestamp(isset($data['sent_at']) ? self::seconds($data['sent_at']) + $skew : $now->getTimestamp(), 'UTC');
+        Station::whereKey($station->id)
+            ->where(fn ($q) => $q->whereNull('last_witness_at')->orWhere('last_witness_at', '<', $mark))
+            ->update(['last_witness_at' => $mark]);
+
         return response()->noContent();
+    }
+
+    /** A client timestamp as Unix seconds, rounded to the nearest second. */
+    public static function seconds(string $at): int
+    {
+        return (int) round(Carbon::parse($at)->getPreciseTimestamp(3) / 1000);
     }
 
     /** HQ: every station of a store with the state of its link. */

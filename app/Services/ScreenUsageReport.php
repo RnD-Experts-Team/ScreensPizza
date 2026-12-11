@@ -1454,13 +1454,91 @@ class ScreenUsageReport
     }
 
     /**
+     * The shift $userId is on at $now, by the report's own shift rules (shiftsStartingOn() for
+     * the work days it can have started on), or null: the latest shift counts as current while
+     * a session starting now would still join it (less than SHIFT_GAP since it was last
+     * connected, less than SHIFT_MAX since it started).
+     *
+     * @return array{date: string, start: int, end: int}|null  end = the latest connected moment so far
+     */
+    public function currentShift(int $userId, int $now): ?array
+    {
+        $today = Carbon::createFromTimestamp($now, self::WORK_DAY_TIMEZONE)->startOfDay();
+        $current = null;
+        // A running shift started less than SHIFT_MAX (16 h) ago: today or yesterday.
+        foreach ([$today->copy()->subDay(), $today] as $day) {
+            foreach ($this->shiftsStartingOn($day->toDateString(), self::WORK_DAY_TIMEZONE, $userId)[$userId] ?? [] as [$a, $b]) {
+                if ($a <= $now && ($current === null || $a >= $current['start'])) {
+                    $current = ['date' => $day->toDateString(), 'start' => $a, 'end' => $b];
+                }
+            }
+        }
+
+        return $current !== null && $now - $current['end'] < self::SHIFT_GAP && $now < $current['start'] + self::SHIFT_MAX
+            ? $current
+            : null;
+    }
+
+    /**
+     * One manager's numbers for their current shift (currentShift()) over [shift start, $until),
+     * by the report's own code: collect() for the shift's work day with the shift cut at $until,
+     * then finalize(), as build() gives a manager's row. With $until at or after the shift's
+     * end these are the report's numbers for the shift.
+     *
+     * @param  array{date: string, start: int, end: int}  $shift
+     * @return array{connected:int, present:int, talking:int, present_blocked:int, talking_unheard:int, present_controls_off:int}
+     */
+    public function settledTotals(int $userId, array $shift, int $until): array
+    {
+        $out = ['connected' => 0, 'present' => 0, 'talking' => 0, 'present_blocked' => 0, 'talking_unheard' => 0, 'present_controls_off' => 0];
+        $from = $shift['start'];
+        // The report counts only time inside the shift: up to its latest connected moment, which
+        // later pushes can only move on.
+        $end = min($shift['end'], $until);
+        if ($end <= $from) {
+            return $out;
+        }
+
+        // Every store the manager has rows at in the range: the report merges their time across stores.
+        $stores = DB::table('stores')
+            ->whereIn('id', ScreenUsageSegment::query()->where('user_id', $userId)
+                ->where('started_at', '<', Carbon::createFromTimestamp($until, 'UTC'))
+                ->where('ended_at', '>', Carbon::createFromTimestamp($from, 'UTC'))
+                ->distinct()->select('store_id'))
+            ->pluck('store_number', 'id')->all();
+        if ($stores === []) {
+            return $out;
+        }
+
+        $partials = [];
+        foreach ($this->collect($stores, Carbon::createFromTimestamp($from, 'UTC'), Carbon::createFromTimestamp($until, 'UTC'),
+            ['date' => $shift['date'], 'shifts' => [$userId => [[$from, $end]]]]) as $uid => $p) {
+            $partials[] = [$shift['date'], $uid, $p];
+        }
+        $row = $this->finalize($stores, $partials, [$userId], self::WORK_DAY_TIMEZONE)['users'][0] ?? null;
+        if ($row === null) {
+            return $out;
+        }
+
+        return [
+            'connected' => (int) $row['on_screen'],
+            'present' => (int) $row['present'],
+            'talking' => (int) $row['talking'],
+            'present_blocked' => (int) $row['present_blocked'],
+            'talking_unheard' => (int) $row['talking_unheard'],
+            'present_controls_off' => (int) $row['present_controls_off'],
+        ];
+    }
+
+    /**
      * Each manager's shifts ([start, end] timestamps) that start on $date in the $tz clock.
      * Two days of history before it are read, so a shift running into the day is seen from
      * its start and never taken for a new one.
      *
+     * @param  int|null  $userId  only this manager (null = all)
      * @return array<int, list<array{0:int,1:int}>>  user id => shifts, in order
      */
-    private function shiftsStartingOn(string $date, string $tz): array
+    private function shiftsStartingOn(string $date, string $tz, ?int $userId = null): array
     {
         $dayStart = Carbon::parse($date, $tz)->startOfDay()->getTimestamp();
         $dayEnd = Carbon::parse($date, $tz)->addDay()->startOfDay()->getTimestamp();
@@ -1470,6 +1548,7 @@ class ScreenUsageReport
         $sessions = [];
         $query = ScreenUsageSegment::query()->toBase()
             ->where('kind', 'session')
+            ->when($userId !== null, fn ($q) => $q->where('user_id', $userId))
             ->where('started_at', '<', Carbon::createFromTimestamp($hi, 'UTC'))
             ->where('ended_at', '>', Carbon::createFromTimestamp($lo, 'UTC'))
             ->select(['user_id', 'started_at', 'ended_at']);
