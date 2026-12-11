@@ -7,6 +7,7 @@ use App\Models\Station;
 use App\Models\Store;
 use App\Services\ScreenUsageReport;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
 
@@ -75,8 +76,9 @@ class ScreenUsageController extends Controller
         // A bad row (station deleted meanwhile, clock skew) is skipped, not
         // fatal: failing the batch would make the browser resend it forever.
         foreach ($data['segments'] as $segment) {
-            $startedAt = Carbon::parse($segment['started_at'])->utc()->addSeconds($skew);
-            $endedAt = Carbon::parse($segment['ended_at'])->utc()->addSeconds($skew);
+            // Both ends to the nearest second, as the station's rows: flooring both could turn a short stretch into 0 s.
+            $startedAt = Carbon::createFromTimestamp(StationLinkController::seconds($segment['started_at']) + $skew, 'UTC');
+            $endedAt = Carbon::createFromTimestamp(StationLinkController::seconds($segment['ended_at']) + $skew, 'UTC');
             $duration = $startedAt->diffInSeconds($endedAt, false);
 
             // Nothing is back-filled: a row ending more than a week ago is not accepted (a
@@ -144,6 +146,17 @@ class ScreenUsageController extends Controller
             ScreenControlEvent::insertOrIgnore($controls);
         }
 
+        // This push's moment on the clock its rows are stored in, as stations.last_witness_at
+        // (StationLinkController::witness()): the page sends this store's whole journal, its open
+        // segments ending at `sent_at`, so anything it sends later was opened after it. Never moved
+        // back by a push that arrives late, and not moved by a batch cut at the page's cap.
+        if (!in_array(count($data['segments']), StationLinkController::CAPPED_BATCH_SIZES, true)) {
+            $mark = Carbon::createFromTimestamp(isset($data['sent_at']) ? StationLinkController::seconds($data['sent_at']) + $skew : $now->getTimestamp(), 'UTC');
+            $key = ['user_id' => $userId, 'store_id' => $storeId];
+            DB::table('screen_usage_pushes')->insertOrIgnore($key + ['pushed_at' => $mark]);
+            DB::table('screen_usage_pushes')->where($key)->where('pushed_at', '<', $mark)->update(['pushed_at' => $mark]);
+        }
+
         return response()->noContent();
     }
 
@@ -160,6 +173,8 @@ class ScreenUsageController extends Controller
      * `verify_from` and `facts_from` (ms or null) and the shift rules come from the report.
      * `reporting_days` (station id => [start, end) ms) are the days each station in the answer
      * reported facts (ScreenUsageReport::reportingDays()): elsewhere its st_online proves nothing.
+     * `settled` (see settled()) is the current shift counted by the report itself up to the moment
+     * everything has arrived, whatever [from, to) asks for: the live counter shows it as it is.
      */
     public function mine(Request $request, ScreenUsageReport $report)
     {
@@ -204,6 +219,95 @@ class ScreenUsageController extends Controller
                 'ended_at' => $s->ended_at->toIso8601String(),
                 'talking_seconds' => $s->talking_seconds,
             ])->values(),
+            'settled' => $this->settled($report, (int) $request->attributes->get('authz_user_id'), now()->getTimestamp()),
         ]);
+    }
+
+    /** A connection ended less than this long ago still holds the live counter back (see settled()). */
+    private const SETTLE_RECENT_SECONDS = 120;
+
+    /**
+     * `until` is held this far behind the push times, for the rows the pages date earlier than
+     * the moment they send them:
+     *  - a talk stretch closes 1.5 s after its last voiced sample, ending at that sample + 100 ms,
+     *    so a push can show it open up to 1.5 s longer than it ends;
+     *  - a talk stretch opens back-dated to the first voiced sample of its 500 ms window (0.4 s);
+     *  - video is judged over the last 2 s of decoded frames.
+     */
+    public const SETTLED_MARGIN_SECONDS = 5;
+
+    /**
+     * The live counter's exact part: this person's numbers for their current shift (the report's
+     * shift rules), counted by the report's own code up to `until`, the moment before which
+     * everything has arrived. Null when they are not on a shift.
+     *
+     * `until` is the earliest of: now; this person's own latest push to every store they are
+     * connected at, or were in the last 2 minutes (screen_usage_pushes; else their latest push
+     * anywhere); and, for every station they are connected to or were in the last 2 minutes,
+     * that station's latest witness push (stations.last_witness_at); less SETTLED_MARGIN_SECONDS.
+     *
+     * Why a row older than `until` cannot arrive later: each page sends its whole journal on
+     * every push, its open segments ending at the push moment, and the push time is that moment
+     * on the clock the rows are stored in (store(), StationLinkController::witness()), only moved
+     * forward, and only by a batch the page did not cut at its cap. A row sent later is one the
+     * page opened after that push, so it starts at or after it, less the back-dating the margin
+     * covers. Station rows filed under this person exist only while they are connected to that
+     * station, so a station that has not pushed during the connection holds `until` at the
+     * connection's start, not at its older mark.
+     *
+     * @return array{since:int, until:int, totals:array<string, int>}|null  times in ms
+     */
+    private function settled(ScreenUsageReport $report, int $userId, int $now): ?array
+    {
+        $shift = $report->currentShift($userId, $now);
+        if ($shift === null) {
+            return null;
+        }
+        $since = $shift['start'];
+        $until = $now;
+        $ts = fn ($at) => Carbon::parse($at, 'UTC')->getTimestamp();
+
+        // Connected now or lately, as the manager saw it (session) or the station did (st_online).
+        // Rows are at most a day long (store(), StationLinkController::witness()): the index on
+        // (user_id, started_at) bounds the read.
+        $recent = $now - self::SETTLE_RECENT_SECONDS;
+        $connections = ScreenUsageSegment::query()->toBase()
+            ->where('user_id', $userId)
+            ->whereIn('kind', ['session', 'st_online'])
+            ->whereNotNull('station_id')
+            ->where('started_at', '>', Carbon::createFromTimestamp($recent - 86400, 'UTC'))
+            ->where('ended_at', '>=', Carbon::createFromTimestamp($recent, 'UTC'))
+            ->groupBy('station_id', 'store_id')
+            ->selectRaw('station_id, store_id, MIN(started_at) as connected_at')
+            ->get();
+
+        // This person's own pushes: to each store they are connected at (one that has not pushed
+        // holds `until` at the shift's start), or, connected nowhere, their latest one.
+        $pushes = DB::table('screen_usage_pushes')->where('user_id', $userId)->pluck('pushed_at', 'store_id');
+        if ($connections->isNotEmpty()) {
+            foreach ($connections->pluck('store_id')->unique() as $storeId) {
+                $until = min($until, isset($pushes[$storeId]) ? $ts($pushes[$storeId]) : $since);
+            }
+        } elseif ($pushes->isNotEmpty()) {
+            $until = min($until, $pushes->map($ts)->max());
+        }
+
+        foreach ($connections->groupBy('station_id') as $stationId => $rows) {
+            $marks ??= Station::whereIn('id', $connections->pluck('station_id')->unique())->pluck('last_witness_at', 'id');
+            $mark = $marks[$stationId] ?? null;
+            $until = min($until, max($ts($rows->min('connected_at')), $mark === null ? PHP_INT_MIN : $ts($mark)));
+        }
+        // Nothing past the shift's latest connected moment is final: the report counts only time inside
+        // the shift, and a new connection that has no length yet does not extend it until it does, so
+        // station rows just after the old end would only count later (end-to-end test: 225 s, then 227 s).
+        // The margin is for rows back-dated before a push; past the shift's end no push is waited for.
+        $until = max($since, $until - self::SETTLED_MARGIN_SECONDS);
+        $until = min($until, $shift['end']);
+
+        return [
+            'since' => $since * 1000,
+            'until' => $until * 1000,
+            'totals' => $report->settledTotals($userId, $shift, $until),
+        ];
     }
 }
