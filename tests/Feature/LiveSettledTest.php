@@ -196,10 +196,10 @@ class LiveSettledTest extends TestCase
         $this->pushedAt(null);
         $this->assertSame($this->at(-60)->getTimestampMs(), $this->settled()['until']);
 
-        // Never later than now, whatever a push says; and always the margin behind.
+        // Never later than the shift's latest connected moment (here 1.5 min ago), whatever a push says.
         $this->pushedAt(5);
         $this->witnessedAt($this->station, 5);
-        $this->assertSame($this->held(0), $this->settled()['until']);
+        $this->assertSame($this->at(-1.5)->getTimestampMs(), $this->settled()['until']);
         $this->assertSame(5, ScreenUsageController::SETTLED_MARGIN_SECONDS);
     }
 
@@ -221,8 +221,9 @@ class LiveSettledTest extends TestCase
         $this->pushedAt(0);
         $this->witnessedAt($this->station, 0);
 
+        // Held at the shift's latest connected moment (30 min ago): nothing after it is final.
         $settled = $this->settled();
-        $this->assertSame($this->held(0), $settled['until']);
+        $this->assertSame($this->at(-30)->getTimestampMs(), $settled['until']);
 
         $report = $this->getJson('/api/usage/report?'.http_build_query([
             'stores' => ['1001'], 'from' => '2026-12-10T05:00:00Z', 'to' => '2026-12-11T05:00:00Z', 'tz' => 'America/New_York',

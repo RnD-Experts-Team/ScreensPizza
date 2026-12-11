@@ -297,7 +297,12 @@ class ScreenUsageController extends Controller
             $mark = $marks[$stationId] ?? null;
             $until = min($until, max($ts($rows->min('connected_at')), $mark === null ? PHP_INT_MIN : $ts($mark)));
         }
+        // Nothing past the shift's latest connected moment is final: the report counts only time inside
+        // the shift, and a new connection that has no length yet does not extend it until it does, so
+        // station rows just after the old end would only count later (end-to-end test: 225 s, then 227 s).
+        // The margin is for rows back-dated before a push; past the shift's end no push is waited for.
         $until = max($since, $until - self::SETTLED_MARGIN_SECONDS);
+        $until = min($until, $shift['end']);
 
         return [
             'since' => $since * 1000,
