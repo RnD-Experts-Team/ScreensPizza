@@ -42,6 +42,15 @@ class StationLinkController extends Controller
     /** A row ending longer ago than this is not accepted: nothing is back-filled. */
     public const MAX_AGE_DAYS = 7;
 
+    /**
+     * The page's batch caps (station and manager pages alike): at most 500 rows a push, 120 in a
+     * keepalive push (its body is limited to 64 KB). A batch of exactly one of these sizes may have
+     * left rows behind in the page's journal, so it does not move the sender's push time forward
+     * (last_witness_at, screen_usage_pushes). A batch that size which was in fact complete only
+     * delays the live counter until the next, smaller push.
+     */
+    public const CAPPED_BATCH_SIZES = [120, 500];
+
     private function hash(string $secret): string
     {
         return hash('sha256', $secret);
@@ -178,8 +187,9 @@ class StationLinkController extends Controller
         $measured = [];
         $states = [];
         foreach ($data['segments'] as $segment) {
-            $a = Carbon::parse($segment['started_at'])->getTimestamp() + $skew;
-            $b = Carbon::parse($segment['ended_at'])->getTimestamp() + $skew;
+            // Both ends to the nearest second: flooring both could turn a short stretch into 0 s.
+            $a = self::seconds($segment['started_at']) + $skew;
+            $b = self::seconds($segment['ended_at']) + $skew;
             if ($b < $a || $b - $a > 86400 || $b > $latest || $b < $oldest) {
                 continue;
             }
@@ -272,7 +282,26 @@ class StationLinkController extends Controller
 
         Station::whereKey($station->id)->update(['last_seen_at' => $now]);
 
+        // The moment this push was made, on the clock its rows are stored in. The page sends its
+        // whole journal each time, the open segments ending at that moment (`sent_at`), so every
+        // row it sends later is one it opened after it: started at or after this mark (rounding
+        // to the nearest second keeps that order). GET /usage/mine counts only up to it.
+        // A push that arrives after a later one does not move the mark back, and a batch cut at
+        // the page's cap (CAPPED_BATCH_SIZES) does not move it at all: rows may be left behind.
+        if (!in_array(count($data['segments']), self::CAPPED_BATCH_SIZES, true)) {
+            $mark = Carbon::createFromTimestamp(isset($data['sent_at']) ? self::seconds($data['sent_at']) + $skew : $now->getTimestamp(), 'UTC');
+            Station::whereKey($station->id)
+                ->where(fn ($q) => $q->whereNull('last_witness_at')->orWhere('last_witness_at', '<', $mark))
+                ->update(['last_witness_at' => $mark]);
+        }
+
         return response()->noContent();
+    }
+
+    /** A client timestamp as Unix seconds, rounded to the nearest second. */
+    public static function seconds(string $at): int
+    {
+        return (int) round(Carbon::parse($at)->getPreciseTimestamp(3) / 1000);
     }
 
     /** HQ: every station of a store with the state of its link. */
