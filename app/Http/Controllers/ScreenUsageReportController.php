@@ -437,6 +437,12 @@ class ScreenUsageReportController extends Controller
      * started on `date` counts whole, overnight included (ScreenUsageReport::workDayRows).
      * A stored day is read from the daily aggregate, any other from the segments; `final` says
      * whether somebody may still be working a shift that started on it.
+     *
+     * `connected_hours` is the time connected to at least one station (on the station rows: with
+     * that station in the main tile). `stations` lists EVERY station at the stores asked for, the
+     * ones nobody watched included (zeros), plus a store's "No main tile" row when it has hours;
+     * its hours are manager-hours (two managers on one station for 1h = 2h), `managers` how many
+     * watched it. The fingerprint workbook (Screens vs Fingerprint) reads both.
      */
     public function daily(Request $request, ScreenUsageReport $report)
     {
@@ -458,12 +464,30 @@ class ScreenUsageReportController extends Controller
         $users = User::whereIn('id', array_unique(array_column($rows, 'user_id')))->get(['id', 'name', 'email'])->keyBy('id');
         $hours = fn (float $seconds) => round($seconds / 3600, 2);
 
+        // Every station of the stores asked for, so the unwatched ones show up too.
+        $stations = [];
+        foreach (Station::whereIn('store_id', array_keys($stores))->orderBy('store_id')->orderBy('name')->get(['id', 'store_id', 'name', 'type']) as $s) {
+            $stations[$s->store_id.':'.$s->id] = ['store' => (string) ($stores[$s->store_id] ?? ''), 'station_id' => $s->id,
+                'station' => $s->name, 'type' => $s->type, 'connected' => 0, 'present' => 0, 'talking' => 0, 'managers' => []];
+        }
+
         $managers = [];
         foreach ($rows as $row) {
             $id = $row['user_id'];
+            $key = $row['station_id'] === null ? 'none:'.$row['store'] : array_search($row['store'], $stores).':'.$row['station_id'];
+            $s = &$stations[$key];
+            $s ??= ['store' => (string) $row['store'], 'station_id' => $row['station_id'], 'station' => $row['station'],
+                'type' => null, 'connected' => 0, 'present' => 0, 'talking' => 0, 'managers' => []];
+            $s['connected'] += $row['on_screen'] ?? 0;
+            $s['present'] += $row['present'];
+            $s['talking'] += $row['talking'];
+            $s['managers'][$id] = true;
+            unset($s);
+
             $m = &$managers[$id];
             $m ??= ['user_id' => $id, 'name' => $users[$id]->name ?? $row['name'], 'email' => $users[$id]->email ?? null,
-                'present' => 0, 'talking' => 0, 'controls_off' => 0, 'sharing' => 0, 'stations' => []];
+                'connected' => 0, 'present' => 0, 'talking' => 0, 'controls_off' => 0, 'sharing' => 0, 'stations' => []];
+            $m['connected'] += $row['on_screen'] ?? 0;
             $m['present'] += $row['present'];
             $m['talking'] += $row['talking'];
             $m['controls_off'] += $row['present_controls_off'] ?? 0;
@@ -472,6 +496,7 @@ class ScreenUsageReportController extends Controller
                 'store' => (string) $row['store'],
                 'station_id' => $row['station_id'],
                 'station' => $row['station'],
+                'connected_hours' => $hours($row['on_screen'] ?? 0),
                 'present_hours' => $hours($row['present']),
                 'talking_hours' => $hours($row['talking']),
                 'controls_off_hours' => $hours($row['present_controls_off'] ?? 0),
@@ -484,16 +509,25 @@ class ScreenUsageReportController extends Controller
             usort($m['stations'], fn (array $a, array $b) => [$a['store'], $a['station']] <=> [$b['store'], $b['station']]);
 
             return ['user_id' => $m['user_id'], 'name' => $m['name'], 'email' => $m['email'],
-                'present_hours' => $hours($m['present']), 'talking_hours' => $hours($m['talking']),
+                'connected_hours' => $hours($m['connected']), 'present_hours' => $hours($m['present']), 'talking_hours' => $hours($m['talking']),
                 'controls_off_hours' => $hours($m['controls_off']), 'sharing_hours' => $hours($m['sharing']), 'stations' => $m['stations']];
         }, array_values($managers));
         usort($managers, fn (array $a, array $b) => strcasecmp($a['name'], $b['name']));
+
+        $stations = array_map(fn (array $s) => [
+            'store' => $s['store'], 'station_id' => $s['station_id'], 'station' => $s['station'], 'type' => $s['type'],
+            'connected_hours' => $hours($s['connected']), 'present_hours' => $hours($s['present']),
+            'talking_hours' => $hours($s['talking']), 'managers' => count($s['managers']),
+        ], array_values($stations));
+        // By store, then name, "No main tile" last in its store.
+        usort($stations, fn (array $a, array $b) => [$a['store'], $a['station_id'] === null, $a['station']] <=> [$b['store'], $b['station_id'] === null, $b['station']]);
 
         return response()->json([
             'date' => $date,
             'tz' => $tz,
             'final' => $date <= ScreenUsageReport::latestFinalWorkDay($tz),
             'managers' => $managers,
+            'stations' => $stations,
         ]);
     }
 
