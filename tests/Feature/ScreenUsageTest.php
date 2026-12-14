@@ -496,6 +496,38 @@ class ScreenUsageTest extends TestCase
         ], $this->summary($this->daily('2026-10-13')));
     }
 
+    public function test_daily_gives_connected_time_and_every_station_for_the_fingerprint_workbook(): void
+    {
+        $this->seedWorkDays();
+        $this->travelTo(Carbon::parse('2026-10-14 18:00', 'America/New_York'));
+        $shape = fn (array $day) => [
+            array_map(fn (array $m) => [$m['name'], $m['connected_hours'], array_column($m['stations'], 'connected_hours')], $day['managers']),
+            array_map(fn (array $s) => [$s['store'], $s['station'], $s['type'], $s['connected_hours'], $s['present_hours'], $s['talking_hours'], $s['managers']], $day['stations']),
+        ];
+        $expected = [
+            [['Maria Manager', 6, [6]], ['Omar Manager', 1.5, [0.5, 1]], ['Zed Long', 16, [16]]],
+            [
+                // Nobody watched the drive-thru: still listed, with zeros.
+                ['1001', 'Drive Through', Station::TYPE_DRIVE_THROUGH, 0, 0, 0, 0],
+                ['1001', 'Make line', Station::TYPE_STANDARD, 6.5, 6.5, 0.17, 2],
+                ['1001', 'No main tile', null, 17, 17, 0, 2],
+            ],
+        ];
+
+        $this->assertEquals($expected, $shape($this->daily('2026-10-12')));
+
+        // A stored day gives the same answer.
+        $this->artisan('usage:aggregate-daily', ['--start' => '2026-10-12', '--end' => '2026-10-12'])->assertSuccessful();
+        ScreenUsageSegment::query()->delete();
+        $this->assertEquals($expected, $shape($this->daily('2026-10-12')));
+
+        // A day nobody worked still lists the stations.
+        $this->assertEquals([[], [
+            ['1001', 'Drive Through', Station::TYPE_DRIVE_THROUGH, 0, 0, 0, 0],
+            ['1001', 'Make line', Station::TYPE_STANDARD, 0, 0, 0, 0],
+        ]], $shape($this->daily('2026-09-01')));
+    }
+
     public function test_daily_is_not_final_while_a_shift_of_the_day_may_still_run(): void
     {
         $this->seedWorkDays();
