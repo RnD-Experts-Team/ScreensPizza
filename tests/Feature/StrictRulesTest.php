@@ -209,4 +209,32 @@ class StrictRulesTest extends TestCase
         $this->assertSame(30 * 60, $user['present']);
         $this->assertSame(15 * 60, $user['talking']);
     }
+
+    public function test_strict_talking_starts_at_the_first_speak_row_not_the_whole_day(): void
+    {
+        $this->manager();
+        $this->saw('st_online', null, 0, 60);
+        $this->saw('st_video', 'receiving', 0, 60);
+        // An older page until minute 30 (only the station's voice detection), then the new page.
+        $this->saw('st_talk', 'speaking', 0, 10);
+        $this->saw('st_hear', 'receiving', 30, 60);
+        $this->row('speak', null, 40, 45);
+        $this->saw('st_talk', 'speaking', 40, 60);
+
+        // 10 minutes by the fact rules before the first speak row (minute 40), then 5 by the strict rule.
+        $this->assertSame(15 * 60, $this->user()['talking']);
+    }
+
+    public function test_a_station_counts_audio_arriving_only_from_its_first_hear_row(): void
+    {
+        $this->manager();
+        $this->saw('st_video', 'receiving', 0, 60);
+        // The station's update arrived at minute 30: before it, its connection stands in.
+        $this->saw('st_online', null, 0, 60);
+        $this->saw('st_hear', 'receiving', 30, 40);
+        $this->row('speak', null, 0, 60);
+
+        // 0-30 on st_online, 30-40 on st_hear, nothing 40-60 (audio no longer arrived).
+        $this->assertSame(40 * 60, $this->user()['talking']);
+    }
 }

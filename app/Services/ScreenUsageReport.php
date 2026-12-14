@@ -290,22 +290,61 @@ class ScreenUsageReport
 
     /**
      * The strict talking inputs one manager's rows give (collect(), dailyRows()): `speak` and
-     * `hear` by station, the raw st_online by station, and `speak_days`, the work days their
-     * page sent a `speak` row (an older page sends none: those days keep the fact rules).
+     * `hear` by station, the raw st_online by station, `speak_days` (speakDays(): from the
+     * first `speak` row of each of the manager's work days to the day's end; before it, and on
+     * days with none, an older page: the fact rules) and `hear_days` (hearDays()).
      *
      * @return array{speak: array<int, list>, hear: array<int, list>, online_raw: array<int, list>, speak_days: list, hear_days: array<int, list>}
      */
-    private function strictInputs(array $speak, array $hear, array $onlineRaw, array $hearDays): array
+    private function strictInputs(array $speak, array $hear, array $onlineRaw, array $speakDays, array $hearDays): array
     {
-        $days = [];
-        foreach ($speak as $ivs) {
-            foreach ($ivs as [$a, $b]) {
-                $days[] = $this->workDayOf($a);
-                $days[] = $this->workDayOf(max($b - 1, $a));
+        return ['speak' => $speak, 'hear' => $hear, 'online_raw' => $onlineRaw, 'speak_days' => $speakDays, 'hear_days' => $hearDays];
+    }
+
+    /**
+     * For each manager, from the first `speak` row their page sent on each work day (any store,
+     * any shift) to the end of that day: the time the strict talking rule applies to them. A page
+     * loaded before the update sends none, so its time keeps the fact rules until then.
+     *
+     * @param  array<int>  $userIds
+     * @return array<int, list<array{0:int,1:int}>>  user id => merged intervals
+     */
+    public function speakDays(array $userIds, int $fromTs, int $toTs): array
+    {
+        if ($userIds === [] || self::strictFrom() === null || $toTs <= self::strictFrom()) {
+            return [];
+        }
+        $query = ScreenUsageSegment::query()->toBase()
+            ->where('kind', 'speak')
+            ->whereIn('user_id', $userIds)
+            ->where('started_at', '<', Carbon::createFromTimestamp($toTs + 86400, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC'))
+            ->select(['user_id', 'started_at', 'ended_at']);
+
+        return $this->fromFirstEvidence($query->cursor(), 'user_id');
+    }
+
+    /**
+     * Rows (with $key, started_at, ended_at) as, per $key, [first start of each work day, day end).
+     * A row running into the next day is evidence there from that day's start.
+     *
+     * @return array<int, list<array{0:int,1:int}>>
+     */
+    private function fromFirstEvidence(iterable $rows, string $key): array
+    {
+        $first = [];
+        foreach ($rows as $r) {
+            $a = Carbon::parse($r->started_at, 'UTC')->getTimestamp();
+            $b = Carbon::parse($r->ended_at, 'UTC')->getTimestamp();
+            for ($t = $a; $t < max($b, $a + 1); ) {
+                [$dayStart, $dayEnd] = $this->workDayOf($t);
+                $id = (int) $r->{$key};
+                $first[$id][$dayStart] = [min($first[$id][$dayStart][0] ?? PHP_INT_MAX, $t), $dayEnd];
+                $t = $dayEnd;
             }
         }
 
-        return ['speak' => $speak, 'hear' => $hear, 'online_raw' => $onlineRaw, 'speak_days' => $this->merge($days), 'hear_days' => $hearDays];
+        return array_map(fn (array $days) => $this->merge(array_values($days)), $first);
     }
 
     /**
@@ -485,15 +524,27 @@ class ScreenUsageReport
     }
 
     /**
-     * The days, in the stores' clock, on which each station sends st_hear (the page that tells
-     * whether a manager's audio arrives): there st_hear decides; elsewhere st_online stands in.
+     * For each station, from its first st_hear row of each work day (any manager) to the day's
+     * end: the page that tells whether a manager's audio arrives runs there, so st_hear decides;
+     * before it (an older page, or the update not loaded yet) st_online stands in.
      *
      * @param  array<int>  $storeIds
      * @return array<int, list<array{0:int,1:int}>>  station id => merged day intervals
      */
     public function hearDays(array $storeIds, int $fromTs, int $toTs): array
     {
-        return $this->stationDays($storeIds, $fromTs, $toTs, ['st_hear']);
+        if ($storeIds === [] || self::strictFrom() === null || $toTs <= self::strictFrom()) {
+            return [];
+        }
+        $query = ScreenUsageSegment::query()->toBase()
+            ->where('surface', ScreenUsageSegment::SURFACE_STATION)
+            ->where('kind', 'st_hear')
+            ->whereIn('store_id', $storeIds)
+            ->where('started_at', '<', Carbon::createFromTimestamp($toTs + 86400, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC'))
+            ->select(['station_id', 'started_at', 'ended_at']);
+
+        return $this->fromFirstEvidence($query->cursor(), 'station_id');
     }
 
     /**
@@ -642,6 +693,7 @@ class ScreenUsageReport
         $users = [];
         $reporting = $this->reportingDays(array_keys($stores), $fromTs, $toTs);
         $hearing = $this->hearDays(array_keys($stores), $fromTs, $toTs);
+        $speaking = $this->speakDays(array_keys($workDay['shifts']), $fromTs, $toTs);
         $query = ScreenUsageSegment::query()->toBase()
             ->whereIn('store_id', array_keys($stores))
             ->whereIn('user_id', array_keys($workDay['shifts']))
@@ -814,7 +866,7 @@ class ScreenUsageReport
             $sets = $this->derive($this->withControls($u['lists'], $u['shown_by'], $u['off_by']),
                 ['main' => $this->mainTiles($mains), 'hidden' => $u['hidden_by'], 'online' => $reported, 'video' => $u['st_video'],
                     'display' => $this->displayBy($u['shown_by'], $u['hidden_by']), 'reporting' => $reporting]);
-            $strict = $this->strictInputs($u['speak'], $u['st_hear'], $u['st_online'], $hearing);
+            $strict = $this->strictInputs($u['speak'], $u['st_hear'], $u['st_online'], $speaking[$uid] ?? [], $hearing);
             $t = fn (array $ivs) => $this->total($ivs);
 
             // Talking checked against the station it was said to: heard while its speaker was
@@ -1297,6 +1349,8 @@ class ScreenUsageReport
             unset($g);
         }
 
+        $speaking = $this->speakDays(array_values(array_unique(array_column($groups, 'user_id'))), $fromTs, $toTs);
+
         $stationNames = $byStation
             ? Station::whereIn('id', array_unique(array_merge([], ...array_map(fn ($g) => array_column($g['tiles'], 2), array_values($groups)))))->pluck('name', 'id')->all()
             : [];
@@ -1307,7 +1361,7 @@ class ScreenUsageReport
             $sets = $this->derive($this->withControls($g['lists'], $g['shown_by'], $g['off_by']),
                 ['main' => $this->mainTiles($g['mains']), 'hidden' => $g['hidden_by'], 'online' => $reported, 'video' => $g['st_video'],
                     'display' => $this->displayBy($g['shown_by'], $g['hidden_by']), 'reporting' => $reporting]);
-            $strict = $this->strictInputs($g['speak'], $g['st_hear'], $g['st_online'], $hearing);
+            $strict = $this->strictInputs($g['speak'], $g['st_hear'], $g['st_online'], $speaking[$g['user_id']] ?? [], $hearing);
             // The daily rows keep build()'s original columns, plus the blocked, unheard and unconfirmed time.
             unset($sets['mic_off'], $sets['unverified'], $sets['present_tab_hidden'], $sets['virtual_cam'], $sets['static_face'],
                 $sets['present_delivered'], $sets['present_static']);
@@ -1836,16 +1890,6 @@ class ScreenUsageReport
     }
 
     /**
-     * Adds the station-control lists derive() reads: station_off, when some station showing the
-     * manager had its camera or mic switched off by a manager, and shown_ok, when some station
-     * showed the manager with both on.
-     *
-     * @param  array<string, list<array{0:int,1:int}>>  $lists
-     * @param  array<int, list<array{0:int,1:int}>>  $shownBy  station id => st_display shown
-     * @param  array<int, list<array{0:int,1:int}>>  $offBy  station id => st_camera / st_mic off
-     * @return array<string, list<array{0:int,1:int}>>
-     */
-    /**
      * Each station's st_display rows (shown or hidden) for this manager: the time it reported
      * on them at all, which derive() takes as confirmation on a station still on the old page.
      *
@@ -1861,6 +1905,16 @@ class ScreenUsageReport
         return $out;
     }
 
+    /**
+     * Adds the station-control lists derive() reads: station_off, when some station showing the
+     * manager had its camera or mic switched off by a manager, and shown_ok, when some station
+     * showed the manager with both on.
+     *
+     * @param  array<string, list<array{0:int,1:int}>>  $lists
+     * @param  array<int, list<array{0:int,1:int}>>  $shownBy  station id => st_display shown
+     * @param  array<int, list<array{0:int,1:int}>>  $offBy  station id => st_camera / st_mic off
+     * @return array<string, list<array{0:int,1:int}>>
+     */
     private function withControls(array $lists, array $shownBy, array $offBy): array
     {
         $ok = [];

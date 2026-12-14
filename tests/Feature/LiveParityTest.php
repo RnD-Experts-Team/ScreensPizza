@@ -141,6 +141,7 @@ class LiveParityTest extends TestCase
             'facts_from' => $mine['facts_from'],
             'strict_from' => $mine['strict_from'],
             'hear_days' => $mine['hear_days'],
+            'speak_days' => $mine['speak_days'],
         ];
     }
 }
