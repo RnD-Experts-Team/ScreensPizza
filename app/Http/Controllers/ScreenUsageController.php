@@ -195,20 +195,24 @@ class ScreenUsageController extends Controller
         // The LiveKit room of every station in the answer: the browser's own unsent segments name the room.
         $stationIds = $segments->pluck('station_id')->filter()->unique()->values();
         $rooms = Station::whereIn('id', $stationIds)->pluck('room_name', 'id');
-        $reporting = $stationIds->isEmpty() ? [] : array_intersect_key(
-            $report->reportingDays(Station::whereIn('id', $stationIds)->distinct()->pluck('store_id')->all(),
-                Carbon::parse($data['from'])->getTimestamp(), Carbon::parse($data['to'])->getTimestamp()),
-            $stationIds->flip()->all(),
-        );
+        $storeIds = $stationIds->isEmpty() ? [] : Station::whereIn('id', $stationIds)->distinct()->pluck('store_id')->all();
+        $range = [Carbon::parse($data['from'])->getTimestamp(), Carbon::parse($data['to'])->getTimestamp()];
+        $reporting = $storeIds === [] ? [] : array_intersect_key($report->reportingDays($storeIds, ...$range), $stationIds->flip()->all());
+        $hearing = $storeIds === [] ? [] : array_intersect_key($report->hearDays($storeIds, ...$range), $stationIds->flip()->all());
+        $strictFrom = ScreenUsageReport::strictFrom();
+        $ms = fn (array $byStation) => (object) array_map(fn (array $days) => array_map(fn (array $d) => [$d[0] * 1000, $d[1] * 1000], $days), $byStation);
 
         return response()->json([
             'now' => now()->getTimestampMs(),
             'verify_from' => $verifyFrom === null ? null : $verifyFrom * 1000,
             'facts_from' => $factsFrom === null ? null : $factsFrom * 1000,
+            'strict_from' => $strictFrom === null ? null : $strictFrom * 1000,
             'shift_gap_seconds' => ScreenUsageReport::SHIFT_GAP,
             'shift_max_seconds' => ScreenUsageReport::SHIFT_MAX,
             'rooms' => (object) $rooms->all(),
-            'reporting_days' => (object) array_map(fn (array $days) => array_map(fn (array $d) => [$d[0] * 1000, $d[1] * 1000], $days), $reporting),
+            'reporting_days' => $ms($reporting),
+            // The days each station sends st_hear (ScreenUsageReport::hearDays()), for the strict talking rule.
+            'hear_days' => $ms($hearing),
             'segments' => $segments->map(fn ($s) => [
                 'id' => $s->id,
                 'station_id' => $s->station_id,

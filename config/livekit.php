@@ -21,6 +21,15 @@ return [
     // (no facts that day), so time before the new pages arrive is safe. Empty: never.
     'facts_from' => env('SCREENS_FACTS_FROM', '2026-12-09 05:00:00'),
 
+    // From this moment on (UTC) the strict rules apply (ScreenUsageReport::strictFrom()):
+    // present needs a station to confirm the manager's video arrives (or, on a station still on
+    // the old page, that it shows the manager), and a face that never moves is not present;
+    // talking is the manager's own speaking (page `speak` rows) while their audio arrives at the
+    // station (st_hear, or st_online on an older station page) and its speaker is not proven
+    // silent; the stations no longer judge voices. A day the manager's page sent no `speak` row
+    // (an older page) keeps the fact rules for talking. Empty: never.
+    'strict_from' => env('SCREENS_STRICT_FROM', '2026-12-15 05:00:00'),
+
     // The lowest speaker volume (percent) a station counts as audible. Decided at the station
     // (b-dashboard MIN_AUDIBLE_LEVEL, the kit's endpoint level); kept here for docs and tests.
     'min_volume' => (int) env('SCREENS_MIN_VOLUME', 30),

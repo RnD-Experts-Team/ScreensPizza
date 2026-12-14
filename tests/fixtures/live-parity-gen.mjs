@@ -37,7 +37,7 @@ function pieces(r, a, b, states, minS, maxS) {
   return out;
 }
 
-function scenario(seed, { stationSkewMs = [0, 0], pageSkewMs = 0 } = {}) {
+function scenario(seed, { stationSkewMs = [0, 0], pageSkewMs = 0, hear = [true, true], speak = true } = {}) {
   const r = rng(seed);
   const ms = () => Math.floor(r() * 1000);
   const id = (at) => makeUlid(r, at);
@@ -57,6 +57,19 @@ function scenario(seed, { stationSkewMs = [0, 0], pageSkewMs = 0 } = {}) {
         const talk = state === "open" ? Math.round(((y - x) / 1000) * r() * 0.4) : 0;
         add(page, { id: id(x), room, kind: "mic", state, surface: "page", started_at: iso(x), ended_at: iso(y), talking_seconds: talk, end_reason: null });
       });
+      // The manager's own speaking (strict talking rule): bursts of 0.5-8 s while connected.
+      if (speak) {
+        for (let t = a + 2000 + ms(); t < b; ) {
+          const len = Math.round((0.5 + r() * 7.5) * 1000);
+          if (t + len < b) add(page, { id: id(t), room, kind: "speak", state: null, surface: "page", started_at: iso(t), ended_at: iso(t + len), talking_seconds: 0, end_reason: null });
+          t += len + Math.round((2 + r() * 40) * 1000) + ms();
+        }
+      }
+      // A still face (a photo) now and then.
+      if (i === 2) {
+        const sa = a + 600_000 + ms();
+        add(page, { id: id(sa), room, kind: "liveness", state: "static", surface: "page", started_at: iso(sa), ended_at: iso(sa + 240_000 + ms()), talking_seconds: 0, end_reason: null });
+      }
       // The station's side of the same connection, on the station's clock.
       const sk = stationSkewMs[k];
       const [ma, mb] = [a + 1300 + ms(), b - 700 - ms()];
@@ -72,6 +85,12 @@ function scenario(seed, { stationSkewMs = [0, 0], pageSkewMs = 0 } = {}) {
       pieces(r, ma, mb, ["v", "v", "v", "gap"], 3, 200)
         .filter(([, , s]) => s === "v")
         .forEach(([x, y]) => st.push({ id: id(x), kind: "video", state: "42", started_at: iso(x + sk), ended_at: iso(y + sk) }));
+      // The manager's audio arriving (st_hear), with gaps, on a station that sends it.
+      if (hear[k]) {
+        pieces(r, ma, mb, ["h", "h", "h", "h", "gap"], 5, 300)
+          .filter(([, , s]) => s === "h")
+          .forEach(([x, y]) => st.push({ id: id(x), kind: "hear", state: "42", started_at: iso(x + sk), ended_at: iso(y + sk) }));
+      }
     }
     // Station-wide states over the whole time, on the station's clock.
     const sk = stationSkewMs[k];
@@ -128,7 +147,8 @@ const out = [
   scenario(1),
   scenario(3, { stationSkewMs: [0, 90_000] }),
   scenario(4, { pageSkewMs: 75_000 }),
-  scenario(5, { stationSkewMs: [-30_000, 0], pageSkewMs: -20_000 }),
+  scenario(5, { stationSkewMs: [-30_000, 0], pageSkewMs: -20_000, hear: [true, false] }),
+  scenario(7, { speak: false }),
 ];
 writeFileSync(process.argv[2], JSON.stringify(out));
 console.log(out.map((s) => `${s.seed}: page ${s.page.length}, stations ${s.stations.map((x) => x.first.length + x.rest.length).join("+")}`).join("\n"));
