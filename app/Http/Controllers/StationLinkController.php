@@ -162,9 +162,12 @@ class StationLinkController extends Controller
             'key' => 'required|string|min:32|max:128',
             'device' => 'required|string|min:32|max:128',
             'sent_at' => 'nullable|date',
+            // The client's own measure of the server's clock minus its own (ms, from a round trip):
+            // trusted over arrival − sent_at, which a request held up in a busy server inflates.
+            'clock_offset_ms' => 'nullable|integer|between:-86400000,86400000',
             'segments' => 'required|array|min:1|max:500',
             'segments.*.id' => 'required|ulid',
-            'segments.*.kind' => ['required', Rule::in(['manager', 'talk', 'video', 'online', 'display', 'audio', 'camera', 'mic'])],
+            'segments.*.kind' => ['required', Rule::in(['manager', 'talk', 'video', 'hear', 'online', 'display', 'audio', 'camera', 'mic'])],
             'segments.*.state' => 'nullable|string|max:16',
             'segments.*.started_at' => 'required|date',
             'segments.*.ended_at' => 'required|date',
@@ -176,7 +179,11 @@ class StationLinkController extends Controller
         }
 
         $now = now();
-        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false) : 0;
+        $skew = match (true) {
+            isset($data['clock_offset_ms']) => $data['clock_offset_ms'] / 1000,
+            isset($data['sent_at']) => Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false),
+            default => 0,
+        };
         $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
         $oldest = $now->copy()->subDays(self::MAX_AGE_DAYS)->getTimestamp();
         $latest = $now->copy()->addMinute()->getTimestamp();
@@ -201,7 +208,7 @@ class StationLinkController extends Controller
                 if ($state !== null && ctype_digit($state)) {
                     $managers[$id] = [(int) $state, $a, $b];
                 }
-            } elseif ($segment['kind'] === 'talk' || $segment['kind'] === 'video') {
+            } elseif (in_array($segment['kind'], ['talk', 'video', 'hear'], true)) {
                 // Per manager like `manager`: the state names whose voice / camera it is.
                 if ($state !== null && ctype_digit($state)) {
                     $measured[$id] = [(int) $state, $kind, ScreenUsageSegment::STATION_KINDS[$kind][0], $a, $b];
