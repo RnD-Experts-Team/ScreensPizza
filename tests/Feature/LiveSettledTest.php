@@ -363,4 +363,26 @@ class LiveSettledTest extends TestCase
         $this->assertTrue($this->station->fresh()->last_witness_at->eq($this->at(-0.25)));
         $this->assertTrue(Carbon::parse($mark(), 'UTC')->eq($this->at(-0.25)));
     }
+
+    public function test_a_push_held_up_in_a_busy_server_is_not_taken_for_a_wrong_clock(): void
+    {
+        // The page built its batch 67 s ago and the server only now handles it; the page's own
+        // round-trip measure says its clock is right (offset 0), so nothing is shifted.
+        $sent = $this->now->copy()->subSeconds(67);
+        $row = fn (string $id) => [
+            'id' => $id, 'room' => 'make-line-1001', 'kind' => 'camera', 'state' => 'visible', 'surface' => 'page',
+            'started_at' => $this->iso($sent->copy()->subSeconds(30)), 'ended_at' => $this->iso($sent),
+        ];
+        $id = (string) Str::ulid();
+        $this->postJson('/api/1001/usage/segments', ['sent_at' => $this->iso($sent), 'clock_offset_ms' => 0, 'segments' => [$row($id)]],
+            $this->headers())->assertNoContent();
+        $camera = ScreenUsageSegment::find(strtolower($id));
+        $this->assertSame($sent->getTimestamp(), $camera->ended_at->getTimestamp());
+
+        // Without the measure the arrival time is all there is: 67 s late reads as a clock 67 s behind.
+        $other = (string) Str::ulid();
+        $this->postJson('/api/1001/usage/segments', ['sent_at' => $this->iso($sent), 'segments' => [$row($other)]],
+            $this->headers())->assertNoContent();
+        $this->assertSame($sent->getTimestamp() + 67, ScreenUsageSegment::find(strtolower($other))->ended_at->getTimestamp());
+    }
 }
