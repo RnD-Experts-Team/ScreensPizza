@@ -47,6 +47,9 @@ class ScreenUsageController extends Controller
 
         $data = $request->validate([
             'sent_at' => 'nullable|date',
+            // The client's own measure of the server's clock minus its own (ms, from a round trip):
+            // trusted over arrival − sent_at, which a request held up in a busy server inflates.
+            'clock_offset_ms' => 'nullable|integer|between:-86400000,86400000',
             'segments' => 'required|array|min:1|max:500',
             'segments.*.id' => 'required|ulid',
             'segments.*.room' => 'nullable|string',
@@ -70,7 +73,11 @@ class ScreenUsageController extends Controller
         $userName = $request->attributes->get('authz_user_name');
 
         // Seconds to add to the client's timestamps (a PC with a wrong clock), measured from arrival.
-        $skew = isset($data['sent_at']) ? Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false) : 0;
+        $skew = match (true) {
+            isset($data['clock_offset_ms']) => $data['clock_offset_ms'] / 1000,
+            isset($data['sent_at']) => Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false),
+            default => 0,
+        };
         $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
 
         // A bad row (station deleted meanwhile, clock skew) is skipped, not
@@ -200,6 +207,8 @@ class ScreenUsageController extends Controller
         $reporting = $storeIds === [] ? [] : array_intersect_key($report->reportingDays($storeIds, ...$range), $stationIds->flip()->all());
         $hearing = $storeIds === [] ? [] : array_intersect_key($report->hearDays($storeIds, ...$range), $stationIds->flip()->all());
         $strictFrom = ScreenUsageReport::strictFrom();
+        $userId = (int) $request->attributes->get('authz_user_id');
+        $speaking = $report->speakDays([$userId], ...$range)[$userId] ?? [];
         $ms = fn (array $byStation) => (object) array_map(fn (array $days) => array_map(fn (array $d) => [$d[0] * 1000, $d[1] * 1000], $days), $byStation);
 
         return response()->json([
@@ -213,6 +222,8 @@ class ScreenUsageController extends Controller
             'reporting_days' => $ms($reporting),
             // The days each station sends st_hear (ScreenUsageReport::hearDays()), for the strict talking rule.
             'hear_days' => $ms($hearing),
+            // From this person's first `speak` row of each work day (ScreenUsageReport::speakDays()).
+            'speak_days' => array_map(fn (array $d) => [$d[0] * 1000, $d[1] * 1000], $speaking),
             'segments' => $segments->map(fn ($s) => [
                 'id' => $s->id,
                 'station_id' => $s->station_id,
@@ -239,6 +250,12 @@ class ScreenUsageController extends Controller
      *  - video is judged over the last 2 s of decoded frames.
      */
     public const SETTLED_MARGIN_SECONDS = 5;
+
+    /**
+     * How long a face must stay still before the page flags it (liveness `static`, back-dated to
+     * when it stopped moving): b-dashboard usage-probe LIVENESS window, 3 minutes.
+     */
+    public const STILL_FACE_SECONDS = 180;
 
     /**
      * The live counter's exact part: this person's numbers for their current shift (the report's
@@ -270,6 +287,10 @@ class ScreenUsageController extends Controller
         $since = $shift['start'];
         $until = $now;
         $ts = fn ($at) => Carbon::parse($at, 'UTC')->getTimestamp();
+        // Under the strict rules a still face is taken away back-dated to where it stopped
+        // moving, up to STILL_FACE_SECONDS before the page flags it: the page's time is final
+        // only that long before its push.
+        $stillWait = ScreenUsageReport::strictFrom() !== null && $now > ScreenUsageReport::strictFrom() ? self::STILL_FACE_SECONDS : 0;
 
         // Connected now or lately, as the manager saw it (session) or the station did (st_online).
         // Rows are at most a day long (store(), StationLinkController::witness()): the index on
@@ -290,10 +311,10 @@ class ScreenUsageController extends Controller
         $pushes = DB::table('screen_usage_pushes')->where('user_id', $userId)->pluck('pushed_at', 'store_id');
         if ($connections->isNotEmpty()) {
             foreach ($connections->pluck('store_id')->unique() as $storeId) {
-                $until = min($until, isset($pushes[$storeId]) ? $ts($pushes[$storeId]) : $since);
+                $until = min($until, isset($pushes[$storeId]) ? $ts($pushes[$storeId]) - $stillWait : $since);
             }
         } elseif ($pushes->isNotEmpty()) {
-            $until = min($until, $pushes->map($ts)->max());
+            $until = min($until, $pushes->map($ts)->max() - $stillWait);
         }
 
         foreach ($connections->groupBy('station_id') as $stationId => $rows) {
