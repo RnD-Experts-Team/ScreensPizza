@@ -164,7 +164,7 @@ class StationLinkController extends Controller
             'sent_at' => 'nullable|date',
             'segments' => 'required|array|min:1|max:500',
             'segments.*.id' => 'required|ulid',
-            'segments.*.kind' => ['required', Rule::in(['manager', 'talk', 'video', 'online', 'display', 'audio', 'camera', 'mic'])],
+            'segments.*.kind' => ['required', Rule::in(['manager', 'talk', 'video', 'hear', 'online', 'display', 'audio', 'camera', 'mic'])],
             'segments.*.state' => 'nullable|string|max:16',
             'segments.*.started_at' => 'required|date',
             'segments.*.ended_at' => 'required|date',
@@ -201,7 +201,7 @@ class StationLinkController extends Controller
                 if ($state !== null && ctype_digit($state)) {
                     $managers[$id] = [(int) $state, $a, $b];
                 }
-            } elseif ($segment['kind'] === 'talk' || $segment['kind'] === 'video') {
+            } elseif (in_array($segment['kind'], ['talk', 'video', 'hear'], true)) {
                 // Per manager like `manager`: the state names whose voice / camera it is.
                 if ($state !== null && ctype_digit($state)) {
                     $measured[$id] = [(int) $state, $kind, ScreenUsageSegment::STATION_KINDS[$kind][0], $a, $b];

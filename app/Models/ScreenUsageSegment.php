@@ -26,7 +26,8 @@ class ScreenUsageSegment extends Model
      * control: a remote change the manager made to a station, a moment (started = ended);
      * these are not kept here but in screen_control_events (ScreenControlEvent).
      */
-    public const KINDS = ['session', 'main', 'camera', 'mic', 'talk_all', 'tab', 'device', 'liveness', 'share', 'control'];
+    /** speak: the manager's own LiveKit speaking detection, per station room their mic is published to. */
+    public const KINDS = ['session', 'main', 'camera', 'mic', 'talk_all', 'tab', 'device', 'liveness', 'share', 'control', 'speak'];
     /** camera `unverified`: on and uncovered, but the face detector could not run. Never present. */
     public const STATES = ['visible', 'no_face', 'covered', 'unverified', 'open', 'dead', 'hidden', 'virtual', 'static',
         'screen', 'audio', 'link'];
@@ -39,7 +40,8 @@ class ScreenUsageSegment extends Model
      * the room, or not), st_camera (its camera), st_mic (only trouble is recorded). Camera and
      * mic `off`: switched off from the dashboard by a manager (who: screen_control_events).
      * st_talk (the manager's voice arriving at the station at speaking level) and st_video (the
-     * manager's camera arriving and moving there) are measured per manager, like st_online.
+     * manager's camera arriving and moving there) are measured per manager, like st_online, and
+     * so is st_hear (the manager's microphone audio arriving and decoded there, at any level).
      */
     public const STATION_KINDS = [
         'st_online' => [null],
@@ -49,6 +51,7 @@ class ScreenUsageSegment extends Model
         'st_mic' => ['missing', 'dead', 'off'],
         'st_talk' => ['speaking'],
         'st_video' => ['receiving'],
+        'st_hear' => ['receiving'],
     ];
 
     protected $fillable = [

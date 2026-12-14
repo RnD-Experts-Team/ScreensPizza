@@ -70,6 +70,7 @@ class LiveParityTest extends TestCase
     {
         $this->fakeAuthServer();
         config(['livekit.facts_from' => '2026-12-01 00:00:00', 'livekit.verify_from' => '2026-11-01 00:00:00',
+            'livekit.strict_from' => '2026-12-10 05:00:00',
             'livekit.host' => 'wss://livekit.test', 'livekit.api_key' => 'key', 'livekit.api_secret' => str_repeat('s', 40)]);
         User::factory()->create(['id' => 42, 'name' => 'Maria Manager']);
         User::factory()->create(['id' => 43, 'name' => 'Other Manager']);
@@ -138,6 +139,8 @@ class LiveParityTest extends TestCase
             'reporting_days' => $mine['reporting_days'],
             'verify_from' => $mine['verify_from'],
             'facts_from' => $mine['facts_from'],
+            'strict_from' => $mine['strict_from'],
+            'hear_days' => $mine['hear_days'],
         ];
     }
 }
