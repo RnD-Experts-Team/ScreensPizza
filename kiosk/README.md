@@ -286,7 +286,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.16.1**, sha256 `39c5e61b2d67a34b1ff26c5e7b30ab4cb96cbb54173fe8ae296bf270b65c1f92`.
+The current release is **2026.12.16.1**, sha256 `a35afe81d62769f8eeed477c0994f856cc9d7bbe9edcf18b72792614edc1a4ce`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
@@ -535,7 +535,7 @@ Stated plainly so nobody takes these as facts:
 11. System Restore as the recovery path: the restore point is best effort and its effect on the input lock was not tested.
 12. MeshCentral UI: labels come from the source file, not from a running server. The remove control in "User Authorizations", the location of "Generate Report..." and the per-device events view were not verified. Removing a user group from a device group with `RemoveUserFromDeviceGroup` was read from the source, not tested.
 13. Loading the new user's registry hive after `CreateProfile` (documented API) and writing the shell policy before the first logon is a standard technique, untested here.
-14. **Facts, heartbeat, updater (kit 2026.12.16.1).** Checked on a Windows 11 Pro development PC, not on a station: every script parses;
+14. **Facts, heartbeat, updater (kit 2026.12.09.1).** Checked on a Windows 11 Pro development PC, not on a station: every script parses;
     all inline C# compiles; the facts code ran there and gave real values (speaker and microphone names, levels, mute, `displayOn` from the
     message-only window, monitor count); the endpoint answered on 127.0.0.1:47613 with the CORS and private network headers, 403 for
     another origin, 204 for `POST /page`; a heartbeat POST reached a local test receiver; the updater ran end to end against a local test
