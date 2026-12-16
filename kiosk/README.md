@@ -206,18 +206,24 @@ A manager picks **Monitor** in a station's sliders panel on the Screens page: *M
 The station page saves the choice and puts it at the end of its window title (`[display=1]`, `[display=2]`, `[display=both]`).
 The watchdog reads it every 2 s. No server is involved.
 
-- **Both:** `DisplaySwitch.exe /clone` (Windows *Duplicate*), and any media window is closed.
+- **Both:** Windows *Duplicate*, and any media window is closed.
 - **1 or 2:**
-  - `DisplaySwitch.exe /extend`.
+  - Windows *Extend*.
   - The station window is moved over the chosen monitor. Monitor 1 is the Windows main display; the others are numbered left to right.
   - A second, muted app window, `<station url>?display=media` titled `Station media [station-media]`, is opened on the other monitor and made full screen with F11. It shows only the station's media library item, or the background logo when there is none.
   - The media window gets its media from the station page inside the same browser (BroadcastChannel and the media cache). It never joins the call and never uses the link.
 - **No choice made:** nothing changes (the behaviour before this feature).
+- **How the mode is set (kit 2026.12.16.2 and later):** with Windows' own `SetDisplayConfig` call (what Win+P does), silently.
+  `DisplaySwitch.exe`, used before, opens Windows' **Project** panel on newer Windows 11 builds; on a kiosk nothing can close it,
+  and while it holds the focus the station page counts itself covered (not present). The watchdog closes such a panel left open
+  by an older kit, at start and before each change.
+- **What Windows shows decides:** duplicate shows as one monitor, extend as several. The watchdog compares that with the choice
+  every 2 s, so a mode changed by hand (Win+P) is put back to the manager's choice.
 - **Limits:**
-  - DisplaySwitch runs at most once per 2 minutes, and only when the choice changes.
+  - A mode change is tried at most every 30 seconds, and only while Windows does not show the chosen mode; after 3 tries in a
+    row that did not take (one monitor plugged in, or a display that cannot duplicate), every 10 minutes.
   - A window is moved at most once per 10 s.
   - The media window is opened at most once per minute.
-  - Newer Windows builds that want numbers instead are retried with `2` (duplicate) or `3` (extend).
 - **Station window, not just the browser:** with two windows open, the watchdog finds the station window by its title. It judges full screen and gives focus to that window only. If only the media window is left, it closes it, so the station window is started again.
 - **Chrome `--kiosk` installs** have one window only: no media window there.
 
@@ -286,7 +292,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.16.1**, sha256 `a35afe81d62769f8eeed477c0994f856cc9d7bbe9edcf18b72792614edc1a4ce`.
+The current release is **2026.12.16.2**, sha256 `8a25c3ca506f8899a318cf7a1beb6c59d2873cf4351c16e29906259c58d461a3`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
