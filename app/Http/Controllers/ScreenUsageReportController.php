@@ -605,7 +605,7 @@ class ScreenUsageReportController extends Controller
         $segments = ScreenUsageSegment::whereIn('store_id', array_keys($stores))
             ->where('user_id', $data['user_id'])
             ->where('started_at', '<', $to)
-            ->where('ended_at', '>', $from)
+            ->where('ended_at', '>', $from)->where('started_at', '>=', ScreenUsageSegment::overlapFloor($from))
             ->orderBy('started_at')
             ->get(['id', 'store_id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds', 'end_reason']);
 

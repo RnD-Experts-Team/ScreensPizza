@@ -225,7 +225,7 @@ class StationLinkController extends Controller
                 ->where('station_id', $station->id)
                 ->where('kind', 'st_online')
                 ->where('started_at', '<', Carbon::createFromTimestamp(max(array_column($states, 4)), 'UTC'))
-                ->where('ended_at', '>', Carbon::createFromTimestamp(min(array_column($states, 3)), 'UTC'))
+                ->where('ended_at', '>', Carbon::createFromTimestamp(min(array_column($states, 3)), 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp(min(array_column($states, 3)), 'UTC')))
                 ->get(['id', 'user_id', 'started_at', 'ended_at']);
             foreach ($earlier as $row) {
                 $managers[$row->id] ??= [

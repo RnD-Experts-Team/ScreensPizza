@@ -54,6 +54,21 @@ class ScreenUsageSegment extends Model
         'st_hear' => ['receiving'],
     ];
 
+    /** The longest a row can be: both writers refuse longer ones (ScreenUsageController::store, StationLinkController::witness). */
+    public const MAX_ROW_SECONDS = 86400;
+
+    /**
+     * The earliest start a row overlapping a range from $from can have. Range queries ask
+     * `started_at < to AND ended_at > from`; only started_at is indexed, so without this floor
+     * the database reads every older row of the store or user. Add it as `started_at >= floor`.
+     */
+    public static function overlapFloor(\DateTimeInterface|string|int $from): \Illuminate\Support\Carbon
+    {
+        $at = is_int($from) ? \Illuminate\Support\Carbon::createFromTimestamp($from, 'UTC') : \Illuminate\Support\Carbon::parse($from)->utc();
+
+        return $at->copy()->subSeconds(self::MAX_ROW_SECONDS);
+    }
+
     protected $fillable = [
         'id',
         'store_id',
