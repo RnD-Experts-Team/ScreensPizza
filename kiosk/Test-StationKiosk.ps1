@@ -172,7 +172,7 @@ $page = $null
 $pageFile = Join-Path $Dir 'status\page.json'
 if (Test-Path -LiteralPath $pageFile) { try { $page = Get-Content -LiteralPath $pageFile -Raw | ConvertFrom-Json } catch { } }
 if ($null -eq $page) { Report 'WARN' 'Station page has not reported to the watchdog (POST /page)' 'status\page.json missing: the updater treats the station as idle' }
-else { Report 'INFO' 'Station page report' ("{0} manager(s) connected, received {1}" -f (Get-Prop $page 'managers'), (Get-Prop $page 'receivedAt')) }
+else { Report 'INFO' 'Station page report' ("{0} manager(s) connected, in call {1}, camera live {2}, received {3}{4}" -f (Get-Prop $page 'managers'), (Get-Prop $page 'inCall' 'unknown'), (Get-Prop $page 'cameraLive' 'unknown'), (Get-Prop $page 'receivedAt'), $(if (Get-Prop $page 'bad' $null) { '; {0} since {1}' -f (Get-Prop $page 'bad'), (Get-Prop $page 'badSince') } else { '' })) }
 
 # ---- kiosk user and autologon
 $user = Get-LocalUser -Name $KioskUser -ErrorAction SilentlyContinue
@@ -322,8 +322,9 @@ else {
     $skipNoMonitor = @($recent | Where-Object { $_ -match 'restart skipped: no monitor' }).Count
     $skipCap = @($recent | Where-Object { $_ -match 'restart skipped: cap reached' }).Count
     $held = @($recent | Where-Object { $_ -match 'browser relaunch held' }).Count
+    $pageRestarts = @($recent | Where-Object { $_ -match 'browser launched \(.*page health' }).Count
     Report 'INFO' 'Watchdog, last 24 hours' "browser started $launches times, not full screen $notFull times, focus given back $noFocus times"
-    Report 'INFO' 'Watchdog repairs, last 24 hours' "repaired in place $repaired times, repair did not help $repairFailed times, restart skipped for no monitor $skipNoMonitor times, for the restart cap $skipCap times, crash relaunch held $held times"
+    Report 'INFO' 'Watchdog repairs, last 24 hours' "repaired in place $repaired times, repair did not help $repairFailed times, restart skipped for no monitor $skipNoMonitor times, for the restart cap $skipCap times, crash relaunch held $held times, restarted for page health $pageRestarts times"
     # Restarts for "not full screen" as recorded by the watchdog for its caps (2 an hour, 6 a day).
     $rsFile = Join-Path $Dir 'status\watchdog-restarts.json'
     if (Test-Path -LiteralPath $rsFile) {
