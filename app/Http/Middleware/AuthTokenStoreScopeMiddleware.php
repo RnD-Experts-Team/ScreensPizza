@@ -42,25 +42,14 @@ class AuthTokenStoreScopeMiddleware
         // 3) Build store_context EXACTLY as TokenVerifyController expects
         $storeContext = $this->buildStoreContext($request);
 
-        // // 4) Redis cache: key includes token+route+method+store_context signature
-        // $cache = Cache::store('redis');
-        // $cacheKey = $this->verifyCacheKey($serviceName, $userToken, $request, $storeContext);
-
-        $verify =
-            // $cache->remember($cacheKey, $cacheTtl, function () use (
-            //     $baseUrl,
-            //     $verifyPath,
-            //     $serviceName,
-            //     $callToken,
-            //     $timeout,
-            //     $retries,
-            //     $retryMs,
-            //     $userToken,
-            //     $request,
-            //     $storeContext
-            // ) {
-            //     return 
-            $this->verifyWithAuthServer(
+        // 4) A definite answer (valid or not, allowed or not) is reused for cache_ttl seconds for the
+        // same token, method, path and store context: the live views call this service every few
+        // seconds per manager, and asking pizzasys each time exhausted it. An "unavailable"
+        // answer is never cached, so the next request asks again.
+        $cacheKey = $this->verifyCacheKey($serviceName, $userToken, $request, $storeContext);
+        $verify = $cacheTtl > 0 ? $this->cachedVerify($cacheKey) : null;
+        if ($verify === null) {
+            $verify = $this->verifyWithAuthServer(
                 $baseUrl,
                 $verifyPath,
                 $serviceName,
@@ -72,7 +61,10 @@ class AuthTokenStoreScopeMiddleware
                 $request,
                 $storeContext
             );
-        // });
+            if ($cacheTtl > 0 && ! ($verify['unavailable'] ?? false)) {
+                $this->rememberVerify($cacheKey, $verify, $cacheTtl);
+            }
+        }
 
         // pizzasys could not judge the token (busy, down, rate-limiting us).
         // That is not the caller's fault: a 401 would log them out.
@@ -244,6 +236,27 @@ class AuthTokenStoreScopeMiddleware
         ksort($arr);
     }
 
+    /** The cached verify answer, or null (none, or the cache store is unreachable: then ask pizzasys). */
+    private function cachedVerify(string $key): ?array
+    {
+        try {
+            $hit = Cache::get($key);
+
+            return is_array($hit) ? $hit : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function rememberVerify(string $key, array $verify, int $ttl): void
+    {
+        try {
+            Cache::put($key, $verify, $ttl);
+        } catch (\Throwable) {
+            // A cache that cannot be written only costs the next request a call to pizzasys.
+        }
+    }
+
     private function verifyCacheKey(string $serviceName, string $userToken, Request $request, array $storeContext): string
     {
         $tokenHash = hash('sha256', $userToken);
@@ -255,7 +268,7 @@ class AuthTokenStoreScopeMiddleware
         $ctxJson = json_encode($storeContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
         $ctxSig = hash('sha256', $ctxJson);
 
-        return 'qa:authz:verify:' . hash('sha256', $serviceName . '|' . $tokenHash . '|' . $method . '|' . $path . '|' . $routeName . '|' . $ctxSig);
+        return 'screens:authz:verify:' . hash('sha256', $serviceName . '|' . $tokenHash . '|' . $method . '|' . $path . '|' . $routeName . '|' . $ctxSig);
     }
 
     /**
