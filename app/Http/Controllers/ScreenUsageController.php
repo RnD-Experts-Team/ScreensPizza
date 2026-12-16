@@ -194,7 +194,7 @@ class ScreenUsageController extends Controller
         $segments = ScreenUsageSegment::query()
             ->where('user_id', (int) $request->attributes->get('authz_user_id'))
             ->where('started_at', '<', Carbon::parse($data['to'])->utc())
-            ->where('ended_at', '>', Carbon::parse($data['from'])->utc())
+            ->where('ended_at', '>', Carbon::parse($data['from'])->utc())->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::parse($data['from'])->utc()))
             ->orderBy('started_at')
             ->get(['id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds']);
 
