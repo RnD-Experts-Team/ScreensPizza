@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.09.1'
+$KIT_VERSION = '2026.12.16.1'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -992,6 +992,11 @@ namespace StationKioskFacts
         static int sessionId = -1;
         static int[] browserPids = new int[0];
         static long browserPidsAt = -100000;
+        // Page health: the station page's reports (POST /page) and what the watchdog made of them.
+        static string listeningSince;           // UTC ISO time the listener last started; null while it is not listening
+        static string badSince, badWhat;        // first report of the current run of "not in call" / "camera off" reports
+        static string heartbeatOkAt;            // last heartbeat ScreensPizza answered with 2xx (UTC ISO)
+        static volatile string pageFacts;       // facts.page, set by the watchdog loop (SetPage)
 
         public static void Start(string stationOrigin, string kitVersion, string api, string stationKey, string status, string browserProcess, string marker)
         {
@@ -1013,6 +1018,25 @@ namespace StationKioskFacts
         }
 
         public static string Facts() { return snapshot; }
+
+        /// <summary>When the local listener last started (UTC ISO), or null while it is not listening.</summary>
+        public static string ListeningSince() { lock (Gate) { return listeningSince; } }
+
+        /// <summary>The page state the heartbeat sends as facts.page (a JSON object), from the watchdog loop.</summary>
+        public static void SetPage(string json) { pageFacts = (json != null && json.Length <= 2048) ? json : null; }
+
+        // The facts with "page" added: the heartbeat's copy only, /facts stays as it is.
+        static string FactsWithPage()
+        {
+            string facts = snapshot;
+            string page = pageFacts;
+            if (facts == null) { return "null"; }
+            if (page == null) { return facts; }
+            int end = facts.LastIndexOf('}');
+            if (end < 1) { return facts; }
+            string head = facts.Substring(0, end).TrimEnd();
+            return head + (head.EndsWith("{") ? "" : ",") + "\"page\":" + page + "}";
+        }
 
         public static bool TryTakeLog(out string line)
         {
@@ -1449,6 +1473,7 @@ namespace StationKioskFacts
                     listener = new HttpListener();
                     listener.Prefixes.Add(Prefix);
                     listener.Start();
+                    lock (Gate) { listeningSince = UtcNow(); }
                     try { listener.TimeoutManager.EntityBody = TimeSpan.FromSeconds(5); } catch (Exception) { }
                     Log("facts endpoint listening on " + Prefix + " for " + origin);
                     lastError = null;
@@ -1464,7 +1489,11 @@ namespace StationKioskFacts
                 {
                     if (ex.Message != lastError) { Log("facts endpoint not available, retrying every minute: " + ex.Message); lastError = ex.Message; }
                 }
-                finally { if (listener != null) { try { listener.Close(); } catch (Exception) { } } }
+                finally
+                {
+                    lock (Gate) { listeningSince = null; }
+                    if (listener != null) { try { listener.Close(); } catch (Exception) { } }
+                }
                 Thread.Sleep(60000);
             }
         }
@@ -1505,13 +1534,35 @@ namespace StationKioskFacts
                 Match m = Regex.Match(text, "\"managers\"\\s*:\\s*(\\d{1,6})");
                 if (!m.Success) { r.StatusCode = 400; return; }
                 Match at = Regex.Match(text, "\"at\"\\s*:\\s*\"([0-9A-Za-z:.+\\-]{1,40})\"");
+                // Page health (kit 2026.12.16.1): true / false, missing or anything else = null (an older page: unknown).
+                string inCall = Flag(text, "inCall");
+                string cameraLive = Flag(text, "cameraLive");
+                string now = UtcNow();
+                // "camera off" only counts in a call: out of the call the page has no camera to publish.
+                string what = inCall == "false" ? "not_in_call" : (inCall == "true" && cameraLive == "false" ? "camera_off" : null);
+                string since, bad;
+                lock (Gate)
+                {
+                    if (what == null) { badSince = null; }
+                    else if (badSince == null) { badSince = now; }
+                    badWhat = what;
+                    since = badSince;
+                    bad = badWhat;
+                }
                 string json = "{\"managers\":" + m.Groups[1].Value + ",\"at\":" + (at.Success ? "\"" + at.Groups[1].Value + "\"" : "null")
-                    + ",\"receivedAt\":\"" + UtcNow() + "\"}";
+                    + ",\"inCall\":" + inCall + ",\"cameraLive\":" + cameraLive
+                    + ",\"receivedAt\":\"" + now + "\",\"bad\":" + Str(bad) + ",\"badSince\":" + Str(since) + "}";
                 WriteStatus("page.json", json);
                 r.StatusCode = 204;
                 return;
             }
             r.StatusCode = 404;
+        }
+
+        static string Flag(string text, string name)
+        {
+            Match f = Regex.Match(text, "\"" + name + "\"\\s*:\\s*(true|false)\\b");
+            return f.Success ? f.Groups[1].Value : "null";
         }
 
         static string lastWriteError;
@@ -1543,12 +1594,15 @@ namespace StationKioskFacts
                 int status = 0;
                 try
                 {
-                    string body = "{\"key\":" + Str(key) + ",\"kit\":" + Str(kit) + ",\"facts\":" + (snapshot ?? "null") + ",\"updater\":" + UpdaterJson() + "}";
+                    string body = "{\"key\":" + Str(key) + ",\"kit\":" + Str(kit) + ",\"facts\":" + FactsWithPage() + ",\"updater\":" + UpdaterJson() + "}";
                     status = Post(apiBase + "/api/kiosk/heartbeat", body);
                     result = "HTTP " + status.ToString(CultureInfo.InvariantCulture);
                 }
                 catch (Exception ex) { result = "failed: " + ex.Message; }
-                WriteStatus("heartbeat.json", "{\"kit\":" + Str(kit) + ",\"at\":\"" + UtcNow() + "\",\"status\":" + status.ToString(CultureInfo.InvariantCulture) + ",\"result\":" + Str(result) + "}");
+                string sentAt = UtcNow();
+                // okAt: the last heartbeat ScreensPizza accepted (2xx). The page-health guard reads it as "this PC's internet works".
+                if (status >= 200 && status < 300) { heartbeatOkAt = sentAt; }
+                WriteStatus("heartbeat.json", "{\"kit\":" + Str(kit) + ",\"at\":\"" + sentAt + "\",\"status\":" + status.ToString(CultureInfo.InvariantCulture) + ",\"result\":" + Str(result) + ",\"okAt\":" + Str(heartbeatOkAt) + "}");
                 if (result != lastResult) { Log("heartbeat: " + result); lastResult = result; }
                 Thread.Sleep(60000);
             }
@@ -1649,6 +1703,10 @@ $unfocusedSince = $null      # when the keyboard focus was first seen outside th
 $lastFocusTry = [datetime]::MinValue
 # Seeded per process from a GUID: System.Random's default seed is the tick count, the same on PCs that start together.
 $rng = New-Object System.Random -ArgumentList ([Guid]::NewGuid().GetHashCode())
+$lastPageCheck = [datetime]::MinValue  # the page-health guard runs every 10 s
+$pageRestartDueAt = $null    # a page-health restart waits for its random spread delay until then
+$pageCapLogged = $false
+$lastRestart = $null         # the last graceful restart by a guard: at (UTC), reason (kept in watchdog-restarts.json)
 
 # Restarts for "not full screen" are capped per station (2 an hour, 6 a calendar day). Their times, and the
 # size of the last real monitor the window covered, are kept on disk so a watchdog restart or a reboot
@@ -1664,6 +1722,7 @@ try {
             if ([datetime]::TryParseExact([string]$s, 's', $inv, [System.Globalization.DateTimeStyles]::None, [ref]$t)) { [void]$restartLog.Add($t) }
         }
         if ([string]$saved.lastGoodMonitor -match '^(\d+)x(\d+)$') { $goodW = [int]$Matches[1]; $goodH = [int]$Matches[2] }
+        if (($null -ne $saved.lastRestart) -and $saved.lastRestart.at) { $lastRestart = [ordered]@{ at = [string]$saved.lastRestart.at; reason = [string]$saved.lastRestart.reason } }
     }
 } catch { Write-WatchdogLog ("restart record unreadable, starting a new one: " + $_.Exception.Message) }
 
@@ -1675,6 +1734,7 @@ function Save-WatchdogState {
     $data = [ordered]@{
         restarts = [string[]]@($keep | ForEach-Object { $_.ToString('s', $script:inv) })
         lastGoodMonitor = ('{0}x{1}' -f $script:goodW, $script:goodH)
+        lastRestart = $script:lastRestart
     }
     try {
         $tmp = $script:statePath + '.tmp'
@@ -1684,13 +1744,136 @@ function Save-WatchdogState {
     } catch { Write-WatchdogLog ("restart record not saved: " + $_.Exception.Message) }
 }
 
-# '' when a restart for "not full screen" is allowed now, otherwise why not.
+# '' when a guard restart ("not full screen" or page health; they share the caps) is allowed now, otherwise why not.
 function Get-RestartCapBlock {
     $now = Get-Date
     $hour = @($script:restartLog | Where-Object { ($now - $_).TotalMinutes -lt 60 }).Count
     $day = @($script:restartLog | Where-Object { $_.Date -eq $now.Date }).Count
     if (($hour -ge 2) -or ($day -ge 6)) { return "cap reached (2/hour, 6/day): $hour in the last hour, $day today" }
     return ''
+}
+
+# Records a guard restart: counted for the caps, and kept as the last restart (sent with the heartbeat).
+function Add-GuardRestart {
+    param([string]$Reason)
+    $now = Get-Date
+    [void]$script:restartLog.Add($now)
+    if ($Reason.Length -gt 200) { $Reason = $Reason.Substring(0, 200) }
+    $script:lastRestart = [ordered]@{ at = $now.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $script:inv); reason = $Reason }
+    Save-WatchdogState
+}
+
+# >>> page-health decision (pure: no clock, no files; exercised by a test script with sample page.json / heartbeat.json)
+function ConvertTo-UtcTime {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $t = [datetime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    if ([datetime]::TryParse([string]$Value, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$t)) { return $t }
+    return $null
+}
+
+function Get-JsonProp {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+
+function Get-LatestTime {
+    $latest = $null
+    foreach ($t in $args) { if (($null -ne $t) -and (($null -eq $latest) -or ($t -gt $latest))) { $latest = $t } }
+    return $latest
+}
+
+# What the page-health guard makes of the station page's last report (status\page.json), the last heartbeat
+# (status\heartbeat.json), when the browser was launched and since when the local listener is up (all UTC).
+#   State   ok | not_in_call | camera_off | silent | unknown (no report yet, or an older page that does not say)
+#   Since   when that state started (null for ok / unknown)
+#   Action  none | restart | held (a restart is wanted but the caps say no: CapBlock)
+# Restart when, and only when, the browser was launched 5 minutes ago or more and either
+#   silent: no report for 3 minutes (since the last report, the launch or the listener start, whichever is latest), or
+#   stuck:  every report for 5 minutes said "not in call" or "camera off" (unknown never counts) and a heartbeat
+#           was accepted by ScreensPizza in the last 2 minutes (the PC's internet works, so a restart can help).
+function Get-PageHealthDecision {
+    param($Page, $Heartbeat, [datetime]$NowUtc, $LaunchedAtUtc, $ListeningSinceUtc, [string]$CapBlock)
+    $r = [ordered]@{ Action = 'none'; Reason = ''; State = 'unknown'; Since = $null }
+    $received = ConvertTo-UtcTime (Get-JsonProp $Page 'receivedAt')
+    if ($null -eq $received) { $r.Reason = 'the station page has never reported on this PC'; return $r }
+    $inCall = Get-JsonProp $Page 'inCall'
+    $camera = Get-JsonProp $Page 'cameraLive'
+    $bad = [string](Get-JsonProp $Page 'bad')
+    $badSince = ConvertTo-UtcTime (Get-JsonProp $Page 'badSince')
+    $isBad = (($bad -eq 'not_in_call') -or ($bad -eq 'camera_off')) -and ($null -ne $badSince)
+    if (($NowUtc - $received).TotalSeconds -ge 180) { $r.State = 'silent'; $r.Since = $received }
+    elseif ($isBad) { $r.State = $bad; $r.Since = $badSince }
+    elseif (($null -eq $inCall) -and ($null -eq $camera)) { $r.State = 'unknown' }
+    else { $r.State = 'ok' }
+
+    $launched = ConvertTo-UtcTime $LaunchedAtUtc
+    $listening = ConvertTo-UtcTime $ListeningSinceUtc
+    if ($null -eq $listening) { $r.Reason = 'the local listener is not running: the page cannot report'; return $r }
+    if (($null -eq $launched) -or (($NowUtc - $launched).TotalMinutes -lt 5)) { $r.Reason = 'browser launched less than 5 minutes ago'; return $r }
+    $want = ''
+    $quiet = $NowUtc - (Get-LatestTime $received $launched $listening)
+    if ($quiet.TotalMinutes -ge 3) {
+        $want = 'page silent for {0} minutes (last report {1:s}Z)' -f [int][Math]::Floor(($NowUtc - $received).TotalMinutes), $received
+    } elseif ($isBad -and ($r.State -ne 'silent')) {
+        $stuckFor = $NowUtc - (Get-LatestTime $badSince $launched)
+        if ($stuckFor.TotalMinutes -ge 5) {
+            $what = if ($bad -eq 'not_in_call') { 'not in the call' } else { 'camera off' }
+            $okAt = ConvertTo-UtcTime (Get-JsonProp $Heartbeat 'okAt')
+            if (($null -ne $okAt) -and (($NowUtc - $okAt).TotalMinutes -le 2)) {
+                $want = 'page {0} for {1} minutes' -f $what, [int][Math]::Floor($stuckFor.TotalMinutes)
+            } else {
+                $r.Reason = 'page {0}, but no heartbeat accepted in the last 2 minutes (internet down?): no restart' -f $what
+            }
+        }
+    }
+    if (-not $want) { return $r }
+    if ($CapBlock) { $r.Action = 'held'; $r.Reason = '{0}; wanted: {1}' -f $CapBlock, $want }
+    else { $r.Action = 'restart'; $r.Reason = $want }
+    return $r
+}
+# <<< page-health decision
+
+# facts.page for the heartbeat (compact JSON, well under 1 KB).
+function ConvertTo-PageFacts {
+    param($Page, $Decision, $LastRestart)
+    $since = $null
+    if ($null -ne $Decision.Since) { $since = $Decision.Since.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $script:inv) }
+    $managers = Get-JsonProp $Page 'managers'
+    $o = [ordered]@{
+        state = $Decision.State
+        since = $since
+        at = Get-JsonProp $Page 'at'
+        receivedAt = Get-JsonProp $Page 'receivedAt'
+        managers = if ($null -ne $managers) { [int]$managers } else { $null }
+        inCall = Get-JsonProp $Page 'inCall'
+        cameraLive = Get-JsonProp $Page 'cameraLive'
+        lastRestart = $null
+    }
+    if ($null -ne $LastRestart) { $o.lastRestart = [ordered]@{ at = [string]$LastRestart.at; reason = [string]$LastRestart.reason } }
+    return (ConvertTo-Json -InputObject $o -Compress -Depth 3)
+}
+
+function Read-StatusJson {
+    param([string]$Name)
+    $path = Join-Path $script:dir "status\$Name"
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return (Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+}
+
+# When the station browser was started (UTC): this watchdog's last launch, else the oldest browser process of the session.
+function Get-BrowserLaunchedAt {
+    param($Procs)
+    if ($script:launchTimes.Count -gt 0) { return $script:launchTimes[$script:launchTimes.Count - 1].ToUniversalTime() }
+    $first = $null
+    foreach ($p in @($Procs)) { try { $t = $p.StartTime; if (($null -eq $first) -or ($t -lt $first)) { $first = $t } } catch { } }
+    if ($null -ne $first) { return $first.ToUniversalTime() }
+    return $script:startedAt.ToUniversalTime()
 }
 
 # Uptime, read once. A cold boot launches the browser at once; a watchdog that starts on a PC that has been
@@ -1733,6 +1916,7 @@ function Start-StationBrowser {
     $script:badSince = $null
     $script:firstRepairAt = $null
     $script:restartDueAt = $null
+    $script:pageRestartDueAt = $null
     $script:launchedOnce = $true
     $keep = @($script:launchTimes | Where-Object { ($now - $_).TotalMinutes -lt 15 })
     $script:launchTimes = New-Object System.Collections.ArrayList
@@ -1936,11 +2120,44 @@ while ($true) {
                             Write-WatchdogLog "restart delayed $spread s (spread)"
                         } elseif ($now -ge $restartDueAt) {
                             # Still wrong after the delay (this branch re-checks it every loop): restart.
-                            [void]$restartLog.Add($now)
-                            Save-WatchdogState
+                            Add-GuardRestart "not full screen: $problem"
                             Start-StationBrowser $cfg $procs "$name, was not full screen: $problem" -Graceful
                         }
                     }
+                }
+            }
+        }
+        # Page-health guard, every 10 s. The station page reports to the facts endpoint every 10 s (POST /page:
+        # managers, in the call, camera live). A page that stopped reporting (frozen, hung, crashed tab) or that
+        # has been out of its call or without a live camera for 5 minutes while this PC's internet works is what
+        # a manager fixes by closing the browser remotely: do that, with the same caps, spread and graceful close
+        # as the full-screen guard. The state also travels with the heartbeat (facts.page).
+        if ($factsOk -and (($now - $lastPageCheck).TotalSeconds -ge 10)) {
+            $lastPageCheck = $now
+            $pageRead = $true
+            try { $page = Read-StatusJson 'page.json'; $hb = Read-StatusJson 'heartbeat.json' } catch { $pageRead = $false }   # mid-write: next round
+            if ($pageRead) {
+                $d = Get-PageHealthDecision -Page $page -Heartbeat $hb -NowUtc $now.ToUniversalTime() -LaunchedAtUtc (Get-BrowserLaunchedAt $procs) `
+                    -ListeningSinceUtc ([StationKioskFacts.Service]::ListeningSince()) -CapBlock (Get-RestartCapBlock)
+                [StationKioskFacts.Service]::SetPage((ConvertTo-PageFacts $page $d $lastRestart))
+                $canAct = ($windows.Count -gt 0) -and ($now -gt $graceUntil)
+                if ($canAct -and ($d.Action -eq 'restart')) {
+                    if ($pageCapLogged) { Write-WatchdogLog 'page health: restart cap allows a restart again'; $pageCapLogged = $false }
+                    if ($null -eq $pageRestartDueAt) {
+                        $spread = $rng.Next(0, 61)
+                        $pageRestartDueAt = $now.AddSeconds($spread)
+                        Write-WatchdogLog ("page health: {0}; restart in {1} s (spread)" -f $d.Reason, $spread)
+                    } elseif ($now -ge $pageRestartDueAt) {
+                        # Still wanted after the delay (re-decided every round): restart.
+                        Add-GuardRestart "page health: $($d.Reason)"
+                        Start-StationBrowser $cfg $procs "$name, page health: $($d.Reason)" -Graceful
+                    }
+                } else {
+                    if ($null -ne $pageRestartDueAt) {
+                        Write-WatchdogLog ("page health: restart cancelled (now {0}{1})" -f $d.State, $(if ($d.Reason) { ': ' + $d.Reason } else { '' }))
+                        $pageRestartDueAt = $null
+                    }
+                    if ($canAct -and ($d.Action -eq 'held') -and (-not $pageCapLogged)) { Write-WatchdogLog "page health: restart skipped: $($d.Reason)"; $pageCapLogged = $true }
                 }
             }
         }
