@@ -24,8 +24,11 @@ On the station everything lives in `C:\ProgramData\StationKiosk\`:
 `Watchdog.ps1`, `StationKioskTick.exe` (compiled on the PC from C# inside the installer), `MeshGuard.ps1`, `Updater.ps1`,
 `Install-StationKiosk.ps1` (a copy of the installed kit), `updater-state.json` (admins only), `previous\` and `staging\` (updater), `status\`.
 
-`status\` holds what the kit reports: `volume.json`, `watchdog.log`, `watchdog-restarts.json`, `page.json` (last report of the
-station page), `heartbeat.json` (last heartbeat sent), `updater.json` and `updater.log`.
+`status\` holds what the kit reports: `volume.json`, `watchdog.log`, `watchdog-restarts.json` (guard restart times for the caps,
+the last real monitor size, and `lastRestart`: `at`, `reason` of the last guard restart), `page.json` (last report of the station page:
+`managers`, `at`, `inCall`, `cameraLive`, `receivedAt`, and `bad` / `badSince`: `not_in_call` or `camera_off` and the first report of
+that run, null when the page is fine or does not say), `heartbeat.json` (last heartbeat sent: `at`, `status`, `result`, and `okAt`, the
+last heartbeat ScreensPizza accepted with 2xx), `updater.json` and `updater.log`.
 
 ## What the installer does
 
@@ -72,7 +75,7 @@ that a browser window exists in the session. If not, it kills leftover browser p
 (each launch is given 20 seconds to show its window). After more than 4 launches in 10 minutes, launches are at least
 5 minutes apart. A watchdog that starts on a PC that has been up for more than 10 minutes waits a random 0 to 60 seconds
 before its first launch, so watchdogs restarted together do not all rejoin the call at once; after a cold boot it launches at once.
-Two guards run in the same loop, because the station page reports "Screen covered" in both cases:
+Two guards run in the same loop, because the station page reports "Screen covered" in both cases (a third, page health, is below):
 
 - **Full screen.** If the browser window does not exactly cover its monitor for 10 seconds (minimized, out of full screen, an old window size, a resolution change), the watchdog first fixes it in place: it restores the window and moves it over the whole monitor, at most once every 30 seconds. The browser is restarted only if the window is still wrong 15 seconds after such a repair, and only when all of these hold:
   - a real monitor has been there for 60 seconds. Windows reporting no monitor, or a monitor of 1024x768 or smaller when the last monitor the window covered was larger, counts as no monitor (switched off, unplugged): no restart, one log line when that starts and one when the monitor is back;
@@ -81,6 +84,21 @@ Two guards run in the same loop, because the station page reports "Screen covere
 
   A restart first asks the browser windows to close and waits up to 6 seconds, so the page can leave the call cleanly; whatever is still running after that is killed.
 - **Focus.** A browser started from a background script is often not given the keyboard focus. After 4 seconds without it, the watchdog hands the focus to the browser window.
+- **Page health** (kit 2026.12.16.1). A page that is still on screen but frozen, out of its call or without a live camera is what a
+  manager used to fix by closing the browser remotely. Every 10 seconds the watchdog reads `status\page.json` (the page's reports,
+  below) and restarts the browser when one of these holds:
+  - **silent:** no report for 3 minutes, counted from the last report, the browser launch or the start of the local listener, whichever
+    is latest (a page that never reported since the launch counts). Only when the facts listener is up and some page has reported on
+    this PC before (no `page.json` at all: nothing is done, so a PC where the page cannot reach 127.0.0.1 is not restarted for that);
+  - **stuck:** every report for 5 minutes said not in the call, or in the call without a live camera, and a heartbeat was accepted by
+    ScreensPizza in the last 2 minutes (the PC's internet works, so a restart can help; without it nothing is done). A page that does
+    not say (an older page, `null`) never counts; nor does a camera the manager switched off, a station whose link is invalid or
+    registered to another device, or a PC with no camera at all (the page sends `null` for those).
+
+  Never within 5 minutes after any browser launch, and only while a browser window exists. The restart shares the full-screen
+  guard's caps and record (2 an hour, 6 a calendar day, `status\watchdog-restarts.json`), waits a random 0 to 60 seconds and is
+  re-decided after the wait (cancelled if the page recovered), and uses the same graceful close. One log line gives the reason
+  (`page health: ...`), one says when a cap held it (`page health: restart skipped: cap reached ...`).
 
 Every event is written to `status\watchdog.log`; the test script summarises the last 24 hours.
 After a reboot the automatic logon brings everything back. Sleep is disabled, so there is no resume case.
@@ -219,14 +237,17 @@ and everything else keeps working.
   - `display.displayOn`: Windows' console display state (off, on, dimmed counts as on). `null` until Windows has said.
   - `speakers`: every active playback device, with its name (the same name the browser shows), whether it is the Windows default, mute, volume level 0 to 100, and `peak`, the loudest level the device played in the last 2 seconds (sampled about 11 times a second).
   - `mic`: the default recording device, with name, mute, `peak` (raw, before the browser's processing) and `zeroFor`, how many seconds its level has been exactly zero without a break (a dead microphone).
-- `POST /page` with `{ "managers": <n>, "at": "<time>" }`: the station page says how many managers are connected (every 10 s and on change). The watchdog writes it to `status\page.json`. The updater reads it to know whether the station is idle.
+- `POST /page` with `{ "managers": <n>, "at": "<time>", "inCall": <bool|null>, "cameraLive": <bool|null> }`: the station page says how many managers are connected (every 10 s and on change), whether it is in its station's LiveKit room (connected), and whether its own published camera track is live (`readyState` live, not muted, enabled; `null` out of the call or when not expected). Missing values are read as `null` (an older page). The watchdog writes it to `status\page.json`. The updater reads it to know whether the station is idle; the page-health guard reads it too.
 - Every answer carries `Access-Control-Allow-Origin: <station origin>` and `Access-Control-Allow-Private-Network: true`. A request from any other web origin gets 403. `POST /page` needs the station origin; `GET /facts` also answers local programs without an origin (the test script uses that).
 
 ### Heartbeat
 
 Every 60 seconds (the first one 5 to 60 seconds after the watchdog starts, at random) the watchdog sends
 `POST https://<screens-api-host>/api/kiosk/heartbeat` with the station key (the last part of the station URL), the kit version,
-the facts above and the updater's state. The result goes to `status\heartbeat.json`; a change of result goes to `status\watchdog.log`.
+the facts above and the updater's state. The facts sent also carry `page` (kit 2026.12.16.1), the page-health guard's view:
+`{ "state": "ok|not_in_call|camera_off|silent|unknown", "since", "at", "receivedAt", "managers", "inCall", "cameraLive",
+"lastRestart": { "at", "reason" } | null }` (about 300 bytes; `GET /facts` does not include it). No extra request.
+The result goes to `status\heartbeat.json`; a change of result goes to `status\watchdog.log`.
 ScreensPizza shows it in the **Stations kit** list (below).
 
 ## Kit updates
@@ -265,7 +286,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.09.1**, sha256 `39c5e61b2d67a34b1ff26c5e7b30ab4cb96cbb54173fe8ae296bf270b65c1f92`.
+The current release is **2026.12.16.1**, sha256 `a35afe81d62769f8eeed477c0994f856cc9d7bbe9edcf18b72792614edc1a4ce`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
@@ -291,7 +312,8 @@ No file upload, no reboot: the new watchdog starts within a minute and the first
 
 In the dashboard, Screen Project monitoring, HQ only. One row per station, problems first: not linked, old kit, not reporting
 (no heartbeat for 3 minutes), outdated, fine. Columns: store, station, linked, kit version, last seen, screen (front, full screen,
-monitors), speaker (name, level, muted), microphone, updater state. A station that never ran the one-time command shows no kit version.
+monitors), page (OK, not in call since, camera off since, page silent since, unknown for older kits, and the last page or
+full-screen restart), speaker (name, level, muted), microphone, updater state. A station that never ran the one-time command shows no kit version.
 
 ## Edition notes
 
@@ -523,5 +545,9 @@ Stated plainly so nobody takes these as facts:
     plays (nothing was played on the test PC), `displayOn` going false when a station monitor sleeps or is switched off (some monitors
     do not tell Windows), the Updater task as SYSTEM, a real update and rollback on a station, and re-registering tasks while the
     updater runs. Try all of these on the pilot PC first.
-15. Rollback counts a heartbeat as soon as the new watchdog has sent one (whatever ScreensPizza answered), so a ScreensPizza outage
+15. **Page health (kit 2026.12.16.1).** The decision was checked with a test script on sample `page.json` / `heartbeat.json` and
+    times; every script parses and all inline C# compiles with the .NET Framework compiler (C# 5). Not observed on a station: a real
+    frozen page, the restart rejoining the call, and how often stores hit the caps. Watch `page health:` lines in `status\watchdog.log`
+    and the page column of the Stations kit list on the pilot PCs first.
+16. Rollback counts a heartbeat as soon as the new watchdog has sent one (whatever ScreensPizza answered), so a ScreensPizza outage
     during an update does not cause a rollback. A new kit that runs but cannot reach ScreensPizza is therefore not rolled back.
