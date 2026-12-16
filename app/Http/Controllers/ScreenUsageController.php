@@ -7,6 +7,7 @@ use App\Models\Station;
 use App\Models\Store;
 use App\Services\ScreenUsageReport;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
@@ -234,8 +235,27 @@ class ScreenUsageController extends Controller
                 'ended_at' => $s->ended_at->toIso8601String(),
                 'talking_seconds' => $s->talking_seconds,
             ])->values(),
-            'settled' => $this->settled($report, (int) $request->attributes->get('authz_user_id'), now()->getTimestamp()),
+            'settled' => $this->settledCached($report, (int) $request->attributes->get('authz_user_id')),
         ]);
+    }
+
+    /**
+     * One manager's settled totals are reused for livekit.settled_cache_seconds: every open page asks every minute, and
+     * counting a whole shift is the costliest part of the answer. The page counts what follows
+     * them itself, so a total a few seconds old changes nothing it shows.
+     */
+    private function settledCached(ScreenUsageReport $report, int $userId): ?array
+    {
+        $compute = fn () => $this->settled($report, $userId, now()->getTimestamp());
+        $ttl = (int) config('livekit.settled_cache_seconds', 20);
+        if ($ttl <= 0) {
+            return $compute();
+        }
+        try {
+            return Cache::remember("screens:settled:{$userId}", $ttl, fn () => ['v' => $compute()])['v'];
+        } catch (\Throwable) {
+            return $compute();
+        }
     }
 
     /** A connection ended less than this long ago still holds the live counter back (see settled()). */
