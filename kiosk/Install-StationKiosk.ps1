@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.16.1'
+$KIT_VERSION = '2026.12.16.2'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -793,6 +793,14 @@ public static class StationKioskDisplay
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern int SetDisplayConfig(uint numPaths, IntPtr paths, uint numModes, IntPtr modes, uint flags);
+    const uint SDC_TOPOLOGY_CLONE = 0x2, SDC_TOPOLOGY_EXTEND = 0x4, SDC_APPLY = 0x80;
+    // Windows' own call behind Win+P, without its "Project" panel (DisplaySwitch.exe opens that
+    // panel on newer Windows 11, and on a kiosk nothing can close it). 0 = done.
+    public static int SetTopology(bool clone)
+    {
+        return SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_APPLY | (clone ? SDC_TOPOLOGY_CLONE : SDC_TOPOLOGY_EXTEND));
+    }
     // "handle|title" of every visible, unowned top-level window of the given processes.
     public static string[] Windows(uint[] pids)
     {
@@ -853,7 +861,10 @@ public static class StationKioskDisplay
 }
 $mediaMarker = '[station-media]'
 $topology = ''                          # what this watchdog last set Windows to: 'clone', 'extend' or ''
-$lastTopologyAt = [datetime]::MinValue  # DisplaySwitch at most once per 2 minutes
+$nextTopologyAt = [datetime]::MinValue  # the next monitor-mode change may be tried from then on (Set-DisplayTopology)
+$topologyTries = 0                      # changes in a row that did not take
+# A "Project" panel an older kit's DisplaySwitch.exe left open would hold the focus: closed at start.
+Get-Process -Name DisplaySwitch -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 $lastDisplayMode = ''
 $lastPlaceAt = [datetime]::MinValue     # moving a window at most once per 10 s
 $lastMediaLaunchAt = [datetime]::MinValue
@@ -1664,25 +1675,28 @@ namespace StationKioskFacts
 # them ('extend'). Once per change of choice, and never more than once per 2 minutes.
 function Set-DisplayTopology {
     param([string]$Kind)
-    if ($script:topology -eq $Kind) { return }
+    # What Windows shows now decides, not what this watchdog set last: someone may have changed it by
+    # hand (Win+P), or a call may not have taken. Duplicate shows as one monitor, extend as several.
+    $count = [StationKioskWin]::MonitorCount()
+    $done = if ($Kind -eq 'clone') { $count -le 1 } else { $count -gt 1 }
+    if ($done) { $script:topology = $Kind; return }
     $now = Get-Date
-    if (($now - $script:lastTopologyAt).TotalSeconds -lt 120) { return }
-    $script:lastTopologyAt = $now
-    $exe = Join-Path $env:SystemRoot 'System32\DisplaySwitch.exe'
-    $before = [StationKioskWin]::MonitorCount()
-    try { Start-Process -FilePath $exe -ArgumentList "/$Kind" -WindowStyle Hidden -Wait -ErrorAction Stop } catch { Write-WatchdogLog ("DisplaySwitch /{0} failed: {1}" -f $Kind, $_.Exception.Message) }
+    if ($now -lt $script:nextTopologyAt) { return }
+    # A "Project" panel an older kit left open (DisplaySwitch.exe) holds the focus: the page then counts
+    # itself covered. Nothing on the kiosk can close it, so it is ended here.
+    Get-Process -Name DisplaySwitch -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $rc = -1
+    try { $rc = [StationKioskDisplay]::SetTopology($Kind -eq 'clone') } catch { Write-WatchdogLog ("monitors: SetDisplayConfig failed: " + $_.Exception.Message) }
     Start-Sleep -Seconds 3
     $after = [StationKioskWin]::MonitorCount()
-    # Newer Windows builds take numbers instead (2 = duplicate, 3 = extend).
-    if ((($Kind -eq 'clone') -and ($after -gt 1)) -or (($Kind -eq 'extend') -and ($after -eq 1) -and ($before -eq 1))) {
-        $num = if ($Kind -eq 'clone') { '2' } else { '3' }
-        try { Start-Process -FilePath $exe -ArgumentList $num -WindowStyle Hidden -Wait -ErrorAction Stop } catch { }
-        Start-Sleep -Seconds 3
-        $after = [StationKioskWin]::MonitorCount()
-    }
+    $ok = if ($Kind -eq 'clone') { $after -le 1 } else { $after -gt 1 }
+    # Tried again in 30 s while it has not taken; after that every 10 minutes (one monitor plugged in,
+    # or a display that cannot duplicate), so the log stays readable.
+    $script:topologyTries = if ($ok) { 0 } else { $script:topologyTries + 1 }
+    $script:nextTopologyAt = if ($ok -or $script:topologyTries -lt 3) { $now.AddSeconds(30) } else { $now.AddMinutes(10) }
     $script:topology = $Kind
     $script:graceUntil = (Get-Date).AddSeconds(10)
-    Write-WatchdogLog ("monitors: Windows set to {0} ({1} monitor(s) before, {2} now)" -f $Kind, $before, $after)
+    Write-WatchdogLog ("monitors: Windows set to {0} (code {1}; {2} monitor(s) before, {3} now{4})" -f $Kind, $rc, $count, $after, $(if ($ok) { '' } else { '; not taken' }))
 }
 
 $sessionId = (Get-Process -Id $PID).SessionId
