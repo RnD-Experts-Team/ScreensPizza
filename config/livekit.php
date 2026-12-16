@@ -29,6 +29,10 @@ return [
     // silent; the stations no longer judge voices. A day the manager's page sent no `speak` row
     // (an older page) keeps the fact rules for talking. Empty: never.
     // How long a manager's settled live-counter totals are reused (GET /usage/mine). 0: never.
+    // How long a work day's report numbers that can still change are reused (ScreenUsageReport::cachedDay);
+    // a day that can no longer change is kept a week. 0: never.
+    'report_cache_seconds' => (int) env('SCREENS_REPORT_CACHE_SECONDS', 60),
+
     'settled_cache_seconds' => (int) env('SCREENS_SETTLED_CACHE_SECONDS', 20),
 
     'strict_from' => env('SCREENS_STRICT_FROM', '2026-12-15 05:00:00'),

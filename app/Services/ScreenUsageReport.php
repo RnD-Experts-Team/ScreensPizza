@@ -7,6 +7,7 @@ use Carbon\CarbonImmutable;
 use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -94,7 +95,11 @@ class ScreenUsageReport
                 if (isset($stored[$date]) && !isset($fallback[$date])) {
                     continue;
                 }
-                foreach ($this->collectWorkDay($stores, $date, isset($stored[$date]) ? $fallback[$date] : null) as $uid => $p) {
+                $users = isset($stored[$date]) ? $fallback[$date] : null;
+                $storeKey = implode(',', array_keys($stores));
+                $userKey = $users === null ? '*' : implode(',', $users);
+                $numbers = $this->cachedDay("collect:{$storeKey}:{$userKey}", $date, fn () => $this->collectWorkDay($stores, $date, $users));
+                foreach ($numbers as $uid => $p) {
                     $partials[] = [$date, $uid, $p];
                 }
             }
@@ -106,7 +111,7 @@ class ScreenUsageReport
         $report = $this->finalize($stores, $partials, $userIds, $tz);
 
         // What each station itself witnessed over the range, and the state of its link.
-        $witness = $this->witness(array_keys($stores), $from->getTimestamp(), $to->getTimestamp());
+        $witness = $this->witnessCached(array_keys($stores), $from->getTimestamp(), $to->getTimestamp());
         $links = Station::whereIn('id', array_column($report['screens'], 'station_id'))->get()->keyBy('id');
         $report['screens'] = array_map(function (array $screen) use ($witness, $links) {
             $w = $witness[$screen['station_id']] ?? [];
@@ -149,6 +154,58 @@ class ScreenUsageReport
      * @param  array<int>  $storeIds
      * @return array<int, array<string, list<array{0:int,1:int}>>>  station id => key => intervals
      */
+    /**
+     * Work out a work day's numbers once and reuse them (livekit.report_cache_seconds; 0: never):
+     * the monitoring page, its exports and Boots on the Ground ask for the same days again and
+     * again, and a day not yet stored is read from every row it has. A day that can no longer
+     * change (latestFinalWorkDay()) is kept a week. The key carries the rules' settings, so a
+     * change of facts_from / strict_from / verify_from is never served from the old numbers.
+     */
+    private function cachedDay(string $what, string $date, callable $compute): mixed
+    {
+        $ttl = (int) config('livekit.report_cache_seconds', 60);
+        if ($ttl <= 0) {
+            return $compute();
+        }
+        $final = $date <= self::latestFinalWorkDay(self::WORK_DAY_TIMEZONE);
+        $rules = implode('|', [self::verifyFrom(), self::factsFrom(), self::strictFrom()]);
+        $key = 'screens:report:'.hash('sha256', $what.'|'.$date.'|'.$rules);
+        try {
+            return Cache::remember($key, $final ? 7 * 86400 : $ttl, fn () => ['v' => $compute()])['v'];
+        } catch (\Throwable) {
+            return $compute();
+        }
+    }
+
+    /**
+     * witness() over the range, built from each store's whole work days (cachedDay()), clipped to
+     * the range: the same days are asked for by every load of the monitoring page.
+     *
+     * @param  array<int>  $storeIds
+     */
+    private function witnessCached(array $storeIds, int $fromTs, int $toTs): array
+    {
+        $lists = [];
+        for ($t = $this->workDayOf($fromTs)[0]; $t < $toTs; $t = $this->workDayOf($t)[1]) {
+            [$dayStart, $dayEnd] = $this->workDayOf($t);
+            $date = (new DateTimeImmutable('@'.$dayStart))->setTimezone(new DateTimeZone(self::WORK_DAY_TIMEZONE))->format('Y-m-d');
+            foreach ($storeIds as $storeId) {
+                $day = $this->cachedDay("witness:{$storeId}", $date, fn () => $this->witness([$storeId], $dayStart, $dayEnd));
+                foreach ($day as $station => $byKey) {
+                    foreach ($byKey as $key => $ivs) {
+                        $lists[$station][$key] = array_merge($lists[$station][$key] ?? [], $this->intersect($ivs, [[$fromTs, $toTs]]));
+                    }
+                }
+            }
+        }
+
+        foreach ($lists as $station => $byKey) {
+            $lists[$station] = array_filter(array_map([$this, 'merge'], $byKey));
+        }
+
+        return array_filter($lists);
+    }
+
     private function witness(array $storeIds, int $fromTs, int $toTs): array
     {
         $out = [];
@@ -156,7 +213,7 @@ class ScreenUsageReport
             ->where('surface', ScreenUsageSegment::SURFACE_STATION)
             ->whereIn('store_id', $storeIds)
             ->where('started_at', '<', Carbon::createFromTimestamp($toTs, 'UTC'))
-            ->where('ended_at', '>', Carbon::createFromTimestamp($fromTs, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp($fromTs, 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp($fromTs, 'UTC')))
             ->select(['station_id', 'kind', 'state', 'started_at', 'ended_at']);
 
         foreach ($query->cursor() as $s) {
@@ -318,7 +375,7 @@ class ScreenUsageReport
             ->where('kind', 'speak')
             ->whereIn('user_id', $userIds)
             ->where('started_at', '<', Carbon::createFromTimestamp($toTs + 86400, 'UTC'))
-            ->where('ended_at', '>', Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC')))
             ->select(['user_id', 'started_at', 'ended_at']);
 
         return $this->fromFirstEvidence($query->cursor(), 'user_id');
@@ -541,7 +598,7 @@ class ScreenUsageReport
             ->where('kind', 'st_hear')
             ->whereIn('store_id', $storeIds)
             ->where('started_at', '<', Carbon::createFromTimestamp($toTs + 86400, 'UTC'))
-            ->where('ended_at', '>', Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp(max($fromTs, self::strictFrom()) - 86400, 'UTC')))
             ->select(['station_id', 'started_at', 'ended_at']);
 
         return $this->fromFirstEvidence($query->cursor(), 'station_id');
@@ -573,7 +630,7 @@ class ScreenUsageReport
             ->whereIn('kind', $kinds)
             ->whereIn('store_id', $storeIds)
             ->where('started_at', '<', Carbon::createFromTimestamp($hi, 'UTC'))
-            ->where('ended_at', '>', Carbon::createFromTimestamp($lo, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp($lo, 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp($lo, 'UTC')))
             ->select(['station_id', 'started_at', 'ended_at']);
         foreach ($query->cursor() as $r) {
             // A row is at most a day long (witness()), so its first and last days cover it.
@@ -698,7 +755,7 @@ class ScreenUsageReport
             ->whereIn('store_id', array_keys($stores))
             ->whereIn('user_id', array_keys($workDay['shifts']))
             ->where('started_at', '<', $to)
-            ->where('ended_at', '>', $from)
+            ->where('ended_at', '>', $from)->where('started_at', '>=', ScreenUsageSegment::overlapFloor($from))
             ->orderBy('started_at')
             ->select(['user_id', 'user_name', 'store_id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds', 'end_reason']);
 
@@ -1225,7 +1282,7 @@ class ScreenUsageReport
         $query = ScreenUsageSegment::query()->toBase()
             ->whereIn('store_id', array_keys($stores))
             ->where('started_at', '<', $to)
-            ->where('ended_at', '>', $from)
+            ->where('ended_at', '>', $from)->where('started_at', '>=', ScreenUsageSegment::overlapFloor($from))
             ->when($userIds, fn ($q) => $q->whereIn('user_id', $userIds))
             ->orderBy('started_at')
             ->select(['user_id', 'user_name', 'store_id', 'station_id', 'kind', 'state', 'surface', 'started_at', 'ended_at', 'talking_seconds', 'end_reason']);
@@ -1496,6 +1553,11 @@ class ScreenUsageReport
      */
     public function workDayRows(array $stores, string $date, string $tz): array
     {
+        return $this->cachedDay('rows:'.implode(',', array_keys($stores)).':'.$tz, $date, fn () => $this->workDayRowsUncached($stores, $date, $tz));
+    }
+
+    private function workDayRowsUncached(array $stores, string $date, string $tz): array
+    {
         $shifts = $this->shiftsStartingOn($date, $tz);
         if ($shifts === []) {
             return [];
@@ -1693,7 +1755,7 @@ class ScreenUsageReport
         $stores = DB::table('stores')
             ->whereIn('id', ScreenUsageSegment::query()->where('user_id', $userId)
                 ->where('started_at', '<', Carbon::createFromTimestamp($until, 'UTC'))
-                ->where('ended_at', '>', Carbon::createFromTimestamp($from, 'UTC'))
+                ->where('ended_at', '>', Carbon::createFromTimestamp($from, 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp($from, 'UTC')))
                 ->distinct()->select('store_id'))
             ->pluck('store_number', 'id')->all();
         if ($stores === []) {
@@ -1740,7 +1802,7 @@ class ScreenUsageReport
             ->where('kind', 'session')
             ->when($userId !== null, fn ($q) => $q->where('user_id', $userId))
             ->where('started_at', '<', Carbon::createFromTimestamp($hi, 'UTC'))
-            ->where('ended_at', '>', Carbon::createFromTimestamp($lo, 'UTC'))
+            ->where('ended_at', '>', Carbon::createFromTimestamp($lo, 'UTC'))->where('started_at', '>=', ScreenUsageSegment::overlapFloor(Carbon::createFromTimestamp($lo, 'UTC')))
             ->select(['user_id', 'started_at', 'ended_at']);
         foreach ($query->cursor() as $s) {
             $a = max(Carbon::parse($s->started_at, 'UTC')->getTimestamp(), $lo);
