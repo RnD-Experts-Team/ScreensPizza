@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.16.2'
+$KIT_VERSION = '2026.12.16.3'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -795,6 +795,66 @@ public static class StationKioskDisplay
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern int SetDisplayConfig(uint numPaths, IntPtr paths, uint numModes, IntPtr modes, uint flags);
     const uint SDC_TOPOLOGY_CLONE = 0x2, SDC_TOPOLOGY_EXTEND = 0x4, SDC_APPLY = 0x80;
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+    // DEVMODEW, display variant (dmPosition / dmDisplayOrientation / dmDisplayFixedOutput in the union).
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DEVMODE
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+        public int dmFields;
+        public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public short dmLogPixels;
+        public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+        public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string device, uint index, ref DISPLAY_DEVICE dd, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE dm);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsEx(string device, ref DEVMODE dm, IntPtr hwnd, uint flags, IntPtr param);
+    const int ENUM_CURRENT_SETTINGS = -1, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1;
+    const int DM_DISPLAYORIENTATION = 0x80, DM_PELSWIDTH = 0x80000, DM_PELSHEIGHT = 0x100000;
+    const uint CDS_UPDATEREGISTRY = 0x1;
+    // "device|orientation" (0 = landscape, 1 = 90, 2 = 180, 3 = 270 degrees) of every display attached to the desktop.
+    public static string[] Orientations()
+    {
+        List<string> found = new List<string>();
+        for (uint i = 0; i < 16; i++)
+        {
+            DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
+            dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevices(null, i, ref dd, 0)) break;
+            if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
+            DEVMODE dm = new DEVMODE();
+            dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            if (EnumDisplaySettings(dd.DeviceName, ENUM_CURRENT_SETTINGS, ref dm)) found.Add(dd.DeviceName + "|" + dm.dmDisplayOrientation);
+        }
+        return found.ToArray();
+    }
+    // Turns one display to the orientation, saved for the current mode (Windows keeps one set of settings
+    // per mode: extend and duplicate each remember their own). 0 = done, or already so.
+    public static int SetOrientation(string device, int orientation)
+    {
+        DEVMODE dm = new DEVMODE();
+        dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+        if (!EnumDisplaySettings(device, ENUM_CURRENT_SETTINGS, ref dm)) return -100;
+        if (dm.dmDisplayOrientation == orientation) return 0;
+        // A quarter turn swaps width and height.
+        if ((dm.dmDisplayOrientation % 2) != (orientation % 2)) { int w = dm.dmPelsWidth; dm.dmPelsWidth = dm.dmPelsHeight; dm.dmPelsHeight = w; }
+        dm.dmDisplayOrientation = orientation;
+        dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        return ChangeDisplaySettingsEx(device, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
+    }
     // Windows' own call behind Win+P, without its "Project" panel (DisplaySwitch.exe opens that
     // panel on newer Windows 11, and on a kiosk nothing can close it). 0 = done.
     public static int SetTopology(bool clone)
@@ -863,6 +923,16 @@ $mediaMarker = '[station-media]'
 $topology = ''                          # what this watchdog last set Windows to: 'clone', 'extend' or ''
 $nextTopologyAt = [datetime]::MinValue  # the next monitor-mode change may be tried from then on (Set-DisplayTopology)
 $topologyTries = 0                      # changes in a row that did not take
+# Each display's orientation as set while Windows extends (status\monitor-orientation.json): duplicate keeps
+# its own settings, so it is given the same orientations after the kit switches to it.
+$orientationPath = Join-Path $dir 'status\monitor-orientation.json'
+$savedOrientation = @{}
+try {
+    if (Test-Path -LiteralPath $orientationPath) {
+        foreach ($p in (Get-Content -LiteralPath $orientationPath -Raw | ConvertFrom-Json).PSObject.Properties) { $savedOrientation[$p.Name] = [int]$p.Value }
+    }
+} catch { Write-WatchdogLog ("saved monitor orientations unreadable: " + $_.Exception.Message) }
+$lastOrientationAt = [datetime]::MinValue  # orientations are put back at most once per 30 s
 # A "Project" panel an older kit's DisplaySwitch.exe left open would hold the focus: closed at start.
 Get-Process -Name DisplaySwitch -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 $lastDisplayMode = ''
@@ -2011,8 +2081,32 @@ while ($true) {
             if ($displayMode -eq 'both') {
                 Set-DisplayTopology 'clone'
                 foreach ($h in $mediaHandles) { [StationKioskDisplay]::Close($h) }
+                # Duplicate remembers its own orientation (landscape by default): give each display the one it
+                # has when extended. Saved by Windows for duplicate, so this is needed once per PC.
+                if (([StationKioskWin]::MonitorCount() -le 1) -and ($savedOrientation.Count -gt 0) -and (($now - $lastOrientationAt).TotalSeconds -ge 30)) {
+                    foreach ($entry in @([StationKioskDisplay]::Orientations())) {
+                        $parts = $entry.Split('|')
+                        if ($savedOrientation.ContainsKey($parts[0]) -and ([int]$parts[1] -ne $savedOrientation[$parts[0]])) {
+                            $lastOrientationAt = $now
+                            $code = [StationKioskDisplay]::SetOrientation($parts[0], $savedOrientation[$parts[0]])
+                            $graceUntil = $now.AddSeconds(10)
+                            Write-WatchdogLog ("monitors: {0} turned to orientation {1} for duplicate (was {2}; code {3})" -f $parts[0], $savedOrientation[$parts[0]], $parts[1], $code)
+                        }
+                    }
+                }
             } elseif ($displayMode -and ($stationHandle -ne [IntPtr]::Zero)) {
                 Set-DisplayTopology 'extend'
+                # Note each display's orientation while extended (what the PC was set up with), for duplicate.
+                if ([StationKioskWin]::MonitorCount() -gt 1) {
+                    $now2 = @{}
+                    foreach ($entry in @([StationKioskDisplay]::Orientations())) { $parts = $entry.Split('|'); $now2[$parts[0]] = [int]$parts[1] }
+                    $changed = ($now2.Count -ne $savedOrientation.Count) -or @($now2.Keys | Where-Object { $savedOrientation[$_] -ne $now2[$_] }).Count -gt 0
+                    if ($changed -and ($now2.Count -gt 0)) {
+                        $savedOrientation = $now2
+                        try { $now2 | ConvertTo-Json -Compress | Set-Content -LiteralPath $orientationPath -Encoding UTF8 } catch { }
+                        Write-WatchdogLog ("monitors: orientations noted while extended: " + (($now2.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join ', '))
+                    }
+                }
                 $mons = @([StationKioskDisplay]::Monitors())
                 if ($mons.Count -gt 0) {
                     $idx = [Math]::Min([int]$displayMode - 1, $mons.Count - 1)
