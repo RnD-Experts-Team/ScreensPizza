@@ -28,6 +28,9 @@ return [
     // station (st_hear, or st_online on an older station page) and its speaker is not proven
     // silent; the stations no longer judge voices. A day the manager's page sent no `speak` row
     // (an older page) keeps the fact rules for talking. Empty: never.
+    // How long a manager's settled live-counter totals are reused (GET /usage/mine). 0: never.
+    'settled_cache_seconds' => (int) env('SCREENS_SETTLED_CACHE_SECONDS', 20),
+
     'strict_from' => env('SCREENS_STRICT_FROM', '2026-12-15 05:00:00'),
 
     // The lowest speaker volume (percent) a station counts as audible. Decided at the station
