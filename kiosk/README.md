@@ -217,6 +217,10 @@ The watchdog reads it every 2 s. No server is involved.
   `DisplaySwitch.exe`, used before, opens Windows' **Project** panel on newer Windows 11 builds; on a kiosk nothing can close it,
   and while it holds the focus the station page counts itself covered (not present). The watchdog closes such a panel left open
   by an older kit, at start and before each change.
+- **Orientation in duplicate (kit 2026.12.16.3 and later):** Windows keeps separate display settings for extend and for duplicate,
+  so monitors turned to portrait while extended came back landscape in duplicate. While extended, the watchdog notes each display's
+  orientation (`status\monitor-orientation.json`); after switching to duplicate it turns each display to that orientation, saved by
+  Windows for duplicate (at most once per 30 s; needed once per PC).
 - **What Windows shows decides:** duplicate shows as one monitor, extend as several. The watchdog compares that with the choice
   every 2 s, so a mode changed by hand (Win+P) is put back to the manager's choice.
 - **Limits:**
@@ -292,7 +296,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.16.2**, sha256 `8a25c3ca506f8899a318cf7a1beb6c59d2873cf4351c16e29906259c58d461a3`.
+The current release is **2026.12.16.3**, sha256 `c8badd9e11d04f2ac73323cfa08289a099329ffa522d303cbf03bad205710953`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
