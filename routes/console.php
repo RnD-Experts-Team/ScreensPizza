@@ -18,9 +18,14 @@ Schedule::command('usage:aggregate-daily')
     ->onOneServer();
 
 // Timed station visits (drive-thru permission): cut off the ones whose time is up. The browser
-// leaves on its own at the deadline; this holds it for one that doesn't.
-Schedule::command('screens:end-visits')
-    ->everyFifteenSeconds()
+// leaves on its own at the deadline; this holds it for one that doesn't. It sweeps every 15 s
+// itself (--minute), in the background: nothing here may be scheduled more often than once a
+// minute, since a sub-minute task keeps schedule:run busy for its whole minute, and the workers'
+// "schedule:run; sleep 60" loop then checks only every other minute (the daily aggregate above
+// was never started from Dec 9 to Dec 18, 2026 that way).
+Schedule::command('screens:end-visits --minute')
+    ->everyMinute()
+    ->runInBackground()
     ->withoutOverlapping()
     ->onOneServer();
 
