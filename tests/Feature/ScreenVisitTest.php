@@ -8,6 +8,7 @@ use App\Models\Store;
 use App\Services\Livekit\LivekitRooms;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Sleep;
 use Tests\Concerns\FakesAuthServer;
 use Tests\TestCase;
 
@@ -210,6 +211,24 @@ class ScreenVisitTest extends TestCase
         $this->removed = [];
         $this->artisan('screens:end-visits')->assertSuccessful();
         $this->assertSame([], $this->removed);
+    }
+
+    public function test_the_scheduled_run_sweeps_every_15_seconds_for_its_minute(): void
+    {
+        Carbon::setTestNow('2026-12-08 15:00:00');
+        $this->asDriveThruHolder();
+        $this->startVisit()->assertOk();
+        $visit = ScreenVisit::sole();
+
+        // Sweeps at :40, :55, 10:10 and 10:25; the visit is due at 15:10:00.
+        Sleep::fake(syncWithCarbon: true);
+        Carbon::setTestNow('2026-12-08 15:09:40');
+        $this->artisan('screens:end-visits --minute')->assertSuccessful();
+
+        $this->assertCount(2, $this->removed);
+        $this->assertSame('2026-12-08 15:10:10', $visit->fresh()->ended_at->format('Y-m-d H:i:s'));
+        $this->assertSame('2026-12-08 15:10:25', now()->format('Y-m-d H:i:s'));
+        Sleep::assertSleptTimes(3);
     }
 
     public function test_the_sweep_ends_the_visit_even_when_livekit_refuses(): void
