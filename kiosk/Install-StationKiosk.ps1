@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.24.1'
+$KIT_VERSION = '2026.12.24.2'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -987,12 +987,14 @@ function Get-DisplayHubPrograms {
             }
         } catch { }
     }
-    return ,$found
+    # The items one by one (none at all when nothing was found), never the list as one item.
+    return $found.ToArray()
 }
 
 # Starts each display-hub program that is not running in this session.
 function Start-DisplayHubs {
     foreach ($hub in @(Get-DisplayHubPrograms)) {
+        if (($null -eq $hub) -or [string]::IsNullOrWhiteSpace([string]$hub.Path)) { continue }
         $exeName = [System.IO.Path]::GetFileNameWithoutExtension($hub.Path)
         $running = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $script:sessionId })
         if ($running.Count -gt 0) { continue }

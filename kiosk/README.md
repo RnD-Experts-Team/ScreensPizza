@@ -200,7 +200,7 @@ installations, and that active hours have no effect when it is enabled. With a u
   They can only be reached with a working input device, and the PC never stops at the logon screen.
 - **Ctrl+Alt+Del screen.** Task Manager, lock, change password and sign out are removed for the kiosk user. The screen itself cannot be removed. It needs a keyboard.
 
-### USB display hubs (kit 2026.12.24.1 and later)
+### USB display hubs (kit 2026.12.24.2 and later; 2026.12.24.1 logged an error each minute and started none)
 
 Some stations drive a monitor through a USB display hub (Win USB Display, DisplayLink, InstantView / Silicon Motion, ...). Those
 wake their monitor from a program in the PC's shared Startup folder or the machine-wide Run list, which Windows' normal desktop
@@ -305,7 +305,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.24.1**, sha256 `edf84acba88ee1ac68f4fdcda9cc9180ce69b3a18dd598d5b3334f040242fb57`.
+The current release is **2026.12.24.2**, sha256 `d89af86e4fab898c4c63ffab3712d0cd383b38679c8b4d90b426975d1fcbfbaf`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
