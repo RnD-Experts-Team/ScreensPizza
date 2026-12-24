@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.16.3'
+$KIT_VERSION = '2026.12.24.1'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -933,6 +933,76 @@ try {
     }
 } catch { Write-WatchdogLog ("saved monitor orientations unreadable: " + $_.Exception.Message) }
 $lastOrientationAt = [datetime]::MinValue  # orientations are put back at most once per 30 s
+
+# USB display hubs (Win USB Display, DisplayLink, InstantView / Silicon Motion, ...) wake their monitor from a
+# program in the PC's shared Startup folder or the machine-wide Run list. Windows' normal desktop starts those at
+# sign-in; the kiosk shell does not, so the hub's monitor stayed dark. The watchdog starts the display-hub
+# programs it finds there - only those, never anything else listed (OneDrive and the like stay off) - and
+# starts one again if it stops. Checked at start and every minute.
+# Matches a display-hub program by its path or name, e.g. "C:\Program Files\Win USB Display\WinUsbDisplay.exe",
+# "...\DisplayLink Manager\DisplayLinkUserInterface.exe", "...\InstantView\InstantView.exe"; not
+# "...\OneDrive\OneDrive.exe" or "SecurityHealthSystray.exe". Tester: https://regex101.com/?regex=(%3Fi)(win%5C%20%3Fusb%5C%20%3Fdisplay%7Cdisplaylink%7Cinstantview%7Csilicon%5C%20%3Fmotion%7Cusb%5C%20%3Fdisplay%7Cmct%5C%20%3Fusb)
+$hubPattern = '(?i)(win\ ?usb\ ?display|displaylink|instantview|silicon\ ?motion|usb\ ?display|mct\ ?usb)'
+$lastHubCheckAt = [datetime]::MinValue
+
+# The display-hub programs set to start at sign-in for every user: @{ Path; Args; Source }.
+function Get-DisplayHubPrograms {
+    $found = New-Object System.Collections.ArrayList
+    $add = {
+        param([string]$Path, [string]$ArgList, [string]$Source)
+        if ([string]::IsNullOrWhiteSpace($Path)) { return }
+        $full = [Environment]::ExpandEnvironmentVariables($Path.Trim().Trim('"'))
+        if (-not ($full -match $script:hubPattern -or $Source -match $script:hubPattern)) { return }
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return }
+        try { $full = (Get-Item -LiteralPath $full).FullName } catch { }
+        if (@($found | Where-Object { $_.Path -eq $full }).Count -eq 0) {
+            [void]$found.Add(@{ Path = $full; Args = $ArgList; Source = $Source })
+        }
+    }
+    # Shortcuts and programs in the shared Startup folder (Windows' "Common Startup").
+    try {
+        $folder = [Environment]::GetFolderPath('CommonStartup')
+        $shell = $null
+        foreach ($item in @(Get-ChildItem -LiteralPath $folder -File -ErrorAction SilentlyContinue)) {
+            if ($item.Extension -eq '.lnk') {
+                if ($null -eq $shell) { $shell = New-Object -ComObject WScript.Shell }
+                $lnk = $shell.CreateShortcut($item.FullName)
+                & $add $lnk.TargetPath $lnk.Arguments $item.Name
+            } elseif ($item.Extension -eq '.exe') {
+                & $add $item.FullName '' $item.Name
+            }
+        }
+    } catch { Write-WatchdogLog ("display hubs: Startup folder unreadable: " + $_.Exception.Message) }
+    # The machine-wide Run lists (64-bit and 32-bit programs).
+    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') {
+        try {
+            $values = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+            foreach ($p in $values.PSObject.Properties) {
+                if ($p.Name -like 'PS*') { continue }
+                $cmd = [string]$p.Value
+                # "C:\path with spaces\app.exe" /args, or C:\path\app.exe /args.
+                $m = [regex]::Match($cmd, '^\s*"([^"]+)"\s*(.*)$')
+                if (-not $m.Success) { $m = [regex]::Match($cmd, '^\s*(\S+?\.exe)\s*(.*)$', 'IgnoreCase') }
+                if ($m.Success) { & $add $m.Groups[1].Value $m.Groups[2].Value $p.Name }
+            }
+        } catch { }
+    }
+    return ,$found
+}
+
+# Starts each display-hub program that is not running in this session.
+function Start-DisplayHubs {
+    foreach ($hub in @(Get-DisplayHubPrograms)) {
+        $exeName = [System.IO.Path]::GetFileNameWithoutExtension($hub.Path)
+        $running = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $script:sessionId })
+        if ($running.Count -gt 0) { continue }
+        try {
+            if ([string]::IsNullOrWhiteSpace($hub.Args)) { Start-Process -FilePath $hub.Path | Out-Null }
+            else { Start-Process -FilePath $hub.Path -ArgumentList $hub.Args | Out-Null }
+            Write-WatchdogLog ("display hub started: {0} (from {1})" -f $hub.Path, $hub.Source)
+        } catch { Write-WatchdogLog ("display hub not started: {0}: {1}" -f $hub.Path, $_.Exception.Message) }
+    }
+}
 # A "Project" panel an older kit's DisplaySwitch.exe left open would hold the focus: closed at start.
 Get-Process -Name DisplaySwitch -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 $lastDisplayMode = ''
@@ -2019,6 +2089,10 @@ while ($true) {
         $procs = @(Get-BrowserProcesses $name)
         $windows = @($procs | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
         $now = Get-Date
+        if (($now - $lastHubCheckAt).TotalSeconds -ge 60) {
+            $lastHubCheckAt = $now
+            try { Start-DisplayHubs } catch { Write-WatchdogLog ("display hubs: " + $_.Exception.Message) }
+        }
         if (($windows.Count -eq 0) -and ($now -gt $graceUntil)) {
             # Crash relaunch: fast, but bounded. More than 4 launches in 10 minutes and the next one
             # waits until 5 minutes after the last.
