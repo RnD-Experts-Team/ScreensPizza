@@ -9,6 +9,7 @@ use App\Http\Controllers\LivekitParticipantController;
 use App\Http\Controllers\LivekitTokenController;
 use App\Http\Controllers\MediaLibraryController;
 use App\Http\Controllers\StationMediaController;
+use App\Http\Controllers\ScreenPlaybackController;
 use App\Http\Controllers\ScreenUsageController;
 use App\Http\Controllers\ScreenUsageReportController;
 use App\Http\Controllers\ScreenVisitController;
@@ -38,6 +39,9 @@ Route::middleware(['throttle:api', 'auth.token.store'])->group(function () {
     Route::get('/usage/boots-on-the-ground', [ScreenUsageReportController::class, 'bootsOnTheGround']);
     // The signed-in person's own segments, for the live "Today" view on the Screens page.
     Route::get('/usage/mine', [ScreenUsageController::class, 'mine']);
+    // Suspected playback on a manager's mic (a song, a recording): the flags and their clips, for review.
+    Route::get('/usage/playback', [ScreenPlaybackController::class, 'index']);
+    Route::get('/usage/playback/clip', [ScreenPlaybackController::class, 'clip']);
 });
 // The same numbers as CSV for Excel, per manager (/usage/export) or cut by the station in the main tile
 // (/usage/export/stations): ?start_date=&end_date=[&stores=a,b][&tz=], no stores = every store.
@@ -107,6 +111,8 @@ Route::prefix('{storeId}')->middleware(['throttle:api', 'auth.token.store'])
         Route::post('/tokens/visit', [ScreenVisitController::class, 'start']);
         Route::post('/tokens/visit/{visit}/extend', [ScreenVisitController::class, 'extend'])->whereNumber('visit');
         Route::post('/usage/segments', [ScreenUsageController::class, 'store'])->withoutMiddleware('throttle:api')->middleware('throttle:api-poll');
+        // The manager's page reports a suspected-playback flag, with a short clip of the mic.
+        Route::post('/usage/playback', [ScreenPlaybackController::class, 'store'])->middleware('throttle:api-upload');
     });
 
 // // Participant listing/removal
