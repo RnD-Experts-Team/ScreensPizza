@@ -35,3 +35,10 @@ Schedule::command('screens:media-broadcasts:resume')
     ->everyFiveMinutes()
     ->withoutOverlapping()
     ->onOneServer();
+
+// Suspected-playback audio clips are kept 14 days (ScreenPlaybackFlag::CLIP_DAYS); the flags stay.
+Schedule::command('usage:prune-playback-clips')
+    ->dailyAt('04:30')
+    ->timezone('America/New_York')
+    ->withoutOverlapping()
+    ->onOneServer();

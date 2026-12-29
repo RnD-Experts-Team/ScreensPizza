@@ -343,6 +343,7 @@ class ThrottleTest extends TestCase
             'POST api/{storeId}/stations/{station}/media/uploads',
             'POST api/{storeId}/stations/{station}/media/uploads/complete-bulk',
             'POST api/{storeId}/stations/{station}/media/uploads/{upload}/complete',
+            'POST api/{storeId}/usage/playback',
         ], $routesWith('throttle:api-upload'));
         $this->assertSame(['POST api/{storeId}/usage/segments'], $routesWith('throttle:api-poll'));
         $this->assertSame(['GET api/usage/export', 'GET api/usage/export/boots-on-the-ground', 'GET api/usage/export/daily', 'GET api/usage/export/stations'], $routesWith('throttle:service-secret'));
