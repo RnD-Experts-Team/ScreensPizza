@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.31.1'
+$KIT_VERSION = '2026.12.31.2'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -2387,8 +2387,9 @@ while ($true) {
 '@
 
 $GuardSource = @'
-# StationKiosk guard. Runs as SYSTEM every 5 minutes. Starts the MeshAgent service if it is stopped, and
-# looks after the Wi-Fi (facts for the heartbeat; adapter hardening where ScreensPizza asks for it).
+# StationKiosk guard. Runs as SYSTEM every 5 minutes. Starts the MeshAgent service if it is stopped, keeps
+# the PC clock in sync, and looks after the Wi-Fi (facts for the heartbeat; adapter hardening where
+# ScreensPizza asks for it).
 param([string]$ServiceName = 'Mesh Agent')
 $log = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'meshguard.log'
 try {
@@ -2399,6 +2400,50 @@ try {
     }
 } catch {
     Add-Content -LiteralPath $log -Value ('{0} error: {1}' -f (Get-Date -Format s), $_.Exception.Message)
+}
+
+# ---- Clock (kit 2026.12.31.2). On a PC that is in no domain, Windows starts its time service only now and
+# then (a weekly task), and these PCs are shut down every night, so their clocks drift: 30 to 60 s behind at
+# Store 17 and Store 20, 17 minutes at Store 43 (measured 2026-12-31, service stopped or disabled). Every row
+# the station reports carries that clock, so a manager's face and the station's "video received" did not line
+# up and the time was not counted. The guard keeps the service on automatic start and running, gives it a
+# time server when it has none, and asks for a resync once an hour (status\clock.json holds the last time).
+try {
+    $clockMark = Join-Path (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'status') 'clock.json'
+    $timeSvc = Get-CimInstance -ClassName Win32_Service -Filter "Name='w32time'" -ErrorAction Stop
+    if ($null -ne $timeSvc) {
+        $started = $false
+        if ([string]$timeSvc.StartMode -ne 'Auto') {
+            Set-Service -Name 'w32time' -StartupType Automatic -ErrorAction Stop
+            Add-Content -LiteralPath $log -Value ('{0} clock: time service start mode was {1}; set to automatic' -f (Get-Date -Format s), $timeSvc.StartMode)
+        }
+        if ([string]$timeSvc.State -ne 'Running') {
+            Start-Service -Name 'w32time' -ErrorAction Stop
+            $started = $true
+            Add-Content -LiteralPath $log -Value ('{0} clock: time service was {1}; started it' -f (Get-Date -Format s), $timeSvc.State)
+        }
+        $params = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' -ErrorAction SilentlyContinue
+        if (($null -eq $params) -or ([string]$params.Type -eq 'NoSync') -or ([string]::IsNullOrWhiteSpace([string]$params.NtpServer))) {
+            & w32tm.exe /config '/manualpeerlist:time.windows.com,0x9' /syncfromflags:manual /update | Out-Null
+            Add-Content -LiteralPath $log -Value ('{0} clock: the time service had no time server; set time.windows.com' -f (Get-Date -Format s))
+            $started = $true
+        }
+        $due = $true
+        if (Test-Path -LiteralPath $clockMark) {
+            $age = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $clockMark).LastWriteTimeUtc).TotalMinutes
+            # A clock that was just stepped can make the file look newer than now: then it is due again.
+            if (($age -ge 0) -and ($age -lt 55)) { $due = $false }
+        }
+        if ($started -or $due) {
+            if ($started) { Start-Sleep -Seconds 3 }
+            $answer = ((& w32tm.exe /resync /force 2>&1 | Out-String) -replace '\s+', ' ').Trim()
+            $mark = '{"at":"' + (Get-Date).ToUniversalTime().ToString('o') + '","started":' + $started.ToString().ToLower() + '}'
+            [System.IO.File]::WriteAllText($clockMark, $mark, (New-Object System.Text.UTF8Encoding($false)))
+            if ($started) { Add-Content -LiteralPath $log -Value ('{0} clock: resync asked: {1}' -f (Get-Date -Format s), $answer) }
+        }
+    }
+} catch {
+    Add-Content -LiteralPath $log -Value ('{0} clock: {1}' -f (Get-Date -Format s), $_.Exception.Message)
 }
 
 # ---- Wi-Fi (kit 2026.12.31.1). Stations on Wi-Fi drop their link for seconds at a time (Store 20, Store 27),

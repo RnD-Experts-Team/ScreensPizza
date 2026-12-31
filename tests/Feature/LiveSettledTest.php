@@ -414,4 +414,37 @@ class LiveSettledTest extends TestCase
             $this->headers())->assertNoContent();
         $this->assertSame($sent->getTimestamp() + 67, ScreenUsageSegment::find(strtolower($other))->ended_at->getTimestamp());
     }
+
+    public function test_a_measured_clock_offset_under_a_minute_is_corrected(): void
+    {
+        // Store 17, 2026-12-31: station PCs whose Windows time service was stopped ran 48 s behind.
+        // The station page measures that itself, so its rows are moved onto the server's clock
+        // (before, only an offset above 60 s was, and "video received" sat 48 s away from the face).
+        $key = $this->postJson("/api/station-links/{$this->station->id}", [], $this->headers())->assertOk()->json('key');
+        $device = str_repeat('a', 64);
+        $this->postJson('/api/station-link/join', ['key' => $key, 'device' => $device])->assertOk();
+        $true = $this->now->copy()->subMinutes(10);
+        $stationClock = $true->copy()->subSeconds(48);
+        $seg = fn (string $kind, string $state, int $from, int $to) => ['id' => (string) Str::ulid(), 'kind' => $kind, 'state' => $state,
+            'started_at' => $this->iso($stationClock->copy()->addSeconds($from)), 'ended_at' => $this->iso($stationClock->copy()->addSeconds($to))];
+        $this->postJson('/api/station-link/witness', ['key' => $key, 'device' => $device, 'sent_at' => $this->iso($this->now->copy()->subSeconds(48)),
+            'clock_offset_ms' => 48_200, 'segments' => [$seg('manager', '42', 0, 120), $seg('video', '42', 10, 100)]])->assertNoContent();
+        $video = ScreenUsageSegment::where('kind', 'st_video')->sole();
+        $this->assertSame(10, (int) $true->diffInSeconds($video->started_at));
+        $this->assertSame(100, (int) $true->diffInSeconds($video->ended_at));
+
+        // The manager's page the same way, and a clock that is only a few seconds off is left alone.
+        $row = fn (string $id, Carbon $end) => [
+            'id' => $id, 'room' => 'make-line-1001', 'kind' => 'camera', 'state' => 'visible', 'surface' => 'page',
+            'started_at' => $this->iso($end->copy()->subSeconds(30)), 'ended_at' => $this->iso($end),
+        ];
+        $end = $this->now->copy()->subMinutes(5);
+        [$fast, $near] = [(string) Str::ulid(), (string) Str::ulid()];
+        $this->postJson('/api/1001/usage/segments', ['sent_at' => $this->iso($this->now), 'clock_offset_ms' => -31_000, 'segments' => [$row($fast, $end)]],
+            $this->headers())->assertNoContent();
+        $this->assertSame($end->getTimestamp() - 31, ScreenUsageSegment::find(strtolower($fast))->ended_at->getTimestamp());
+        $this->postJson('/api/1001/usage/segments', ['sent_at' => $this->iso($this->now), 'clock_offset_ms' => 3_400, 'segments' => [$row($near, $end)]],
+            $this->headers())->assertNoContent();
+        $this->assertSame($end->getTimestamp(), ScreenUsageSegment::find(strtolower($near))->ended_at->getTimestamp());
+    }
 }
