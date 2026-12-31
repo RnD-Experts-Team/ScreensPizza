@@ -269,6 +269,36 @@ the facts above and the updater's state. The facts sent also carry `page` (kit 2
 The result goes to `status\heartbeat.json`; a change of result goes to `status\watchdog.log`.
 ScreensPizza shows it in the **Stations kit** list (below).
 
+### Wi-Fi (kit 2026.12.31.1 and later)
+
+Stations on Wi-Fi lose their link for seconds at a time (Store 20 on 2026-12-25: 25 drops "by the driver" in a
+day with 91 % signal and a single access point; Store 27 on 2026-12-29), and each drop takes the station out of
+its call. The SYSTEM guard task (`\StationKiosk\MeshGuard`, every 5 minutes) now also looks after the Wi-Fi.
+
+**Facts.** It writes `status\wifi.json`, which the watchdog sends with the heartbeat as `facts.wifi`:
+
+| Field | Meaning |
+|---|---|
+| `wifi`, `wired` | A wireless / a wired adapter is up. |
+| `adapter`, `driver` | The wireless adapter and its driver version. |
+| `ssid`, `signal`, `band`, `channel`, `rate` | From `netsh wlan show interfaces` (signal in percent, rate in Mbps). Null where Windows refuses it. |
+| `powerSave` | Windows may switch the adapter off to save power. |
+| `drops1h`, `drops24h` | Times the link was lost: WLAN-AutoConfig event 8003, plus security handshakes that had to start over (11010 without an 11005). |
+| `asked`, `hardened` | ScreensPizza names this station for hardening; the settings below were changed. |
+
+**Hardening.** Only for a station ScreensPizza names: the heartbeat's answer carries `wifi_harden`
+(`config/kiosk.php` `wifi_harden_stores`, env `KIOSK_WIFI_HARDEN_STORES`: store numbers, comma separated, `*` for
+all; by default Store 20 and Store 27). The watchdog keeps the answer in `status\server.json`. On a named
+station, once, and never while a manager is connected (each change restarts the adapter for a few seconds):
+
+- Windows may no longer switch the adapter off to save power;
+- every "Roam..." advanced property goes to its lowest setting (or Disabled where there is no "Lowest");
+- "Preferred Band" goes to "No Preference" where the driver has that value.
+
+The values found are kept in `wifi-hardening.json` (kit folder) and every change is written to `wifi.log`. A
+station that is no longer named puts its settings back at the next run. Nothing here can fix a weak signal
+or a bad access point: the facts show those, a cable fixes them.
+
 ## Kit updates
 
 Stations update themselves. Nobody has to touch a station for a new kit version after the one-time command below.
@@ -305,7 +335,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.24.2**, sha256 `d89af86e4fab898c4c63ffab3712d0cd383b38679c8b4d90b426975d1fcbfbaf`.
+The current release is **2026.12.31.1**, sha256 `c4b09bd2bcd5da617eb61cbcae9cca2217f0f60ee2fc0ef4b6c244213ff96b93`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
@@ -314,7 +344,7 @@ Stations installed before the self-updating kit have no updater yet. Run this on
 (one line; replace `<screens-api-host>` with the ScreensPizza host):
 
 ```
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $a='https://<screens-api-host>'; $f=Join-Path $env:ProgramData 'StationKiosk\Install-StationKiosk.download.ps1'; (New-Object Net.WebClient).DownloadFile($a+'/api/kiosk/release/installer',$f); if((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '39c5e61b2d67a34b1ff26c5e7b30ab4cb96cbb54173fe8ae296bf270b65c1f92'){Remove-Item -LiteralPath $f -Force; Write-Output 'StationKiosk: installer sha256 mismatch, nothing changed'; exit 9}; & $f -ApiBase $a -FromSavedState; $c=$LASTEXITCODE; Remove-Item -LiteralPath $f -Force; exit $c"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $a='https://<screens-api-host>'; $f=Join-Path $env:ProgramData 'StationKiosk\Install-StationKiosk.download.ps1'; (New-Object Net.WebClient).DownloadFile($a+'/api/kiosk/release/installer',$f); if((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne 'c4b09bd2bcd5da617eb61cbcae9cca2217f0f60ee2fc0ef4b6c244213ff96b93'){Remove-Item -LiteralPath $f -Force; Write-Output 'StationKiosk: installer sha256 mismatch, nothing changed'; exit 9}; & $f -ApiBase $a -FromSavedState; $c=$LASTEXITCODE; Remove-Item -LiteralPath $f -Force; exit $c"
 ```
 
 What it does: downloads the released installer, checks it against the sha256 written in the command (the release above),
