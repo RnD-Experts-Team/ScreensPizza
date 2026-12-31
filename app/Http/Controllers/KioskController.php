@@ -74,7 +74,8 @@ class KioskController extends Controller
 
     /**
      * POST /kiosk/heartbeat, every 60 s from the kit's watchdog: its version, its facts (the
-     * watchdog's /facts) and the updater's state. Overwrites the station's one row.
+     * watchdog's /facts, with `page` and, from kit 2026.12.31.1, `wifi`) and the updater's state.
+     * Overwrites the station's one row. The answer says what is asked of the station: `wifi_harden`.
      */
     public function heartbeat(Request $request)
     {
@@ -87,7 +88,7 @@ class KioskController extends Controller
             'updater.note' => 'nullable|string|max:2000',
         ]);
 
-        $station = Station::where('link_hash', hash('sha256', $data['key']))->first(['id']);
+        $station = Station::where('link_hash', hash('sha256', $data['key']))->first(['id', 'store_id']);
         if ($station === null) {
             return response()->json(['error' => 'unknown_link'], 404);
         }
@@ -106,7 +107,20 @@ class KioskController extends Controller
             'updater_note' => isset($data['updater']['note']) ? mb_substr($data['updater']['note'], 0, 500) : null,
         ]);
 
-        return response()->noContent();
+        // What ScreensPizza asks of this station. Kits before 2026.12.31.1 read the status only.
+        return response()->json(['wifi_harden' => $this->wifiHardenAsked((int) $station->store_id)]);
+    }
+
+    /** Is this store's Wi-Fi hardening switched on (config kiosk.wifi_harden_stores)? */
+    private function wifiHardenAsked(int $storeId): bool
+    {
+        $stores = (array) config('kiosk.wifi_harden_stores', []);
+        if ($stores === []) {
+            return false;
+        }
+
+        return in_array('*', $stores, true)
+            || in_array((string) Store::whereKey($storeId)->value('store_number'), $stores, true);
     }
 
     /**

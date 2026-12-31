@@ -68,7 +68,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # Kit version (YYYY.MM.DD.N, compared as dotted integers). Raise it for every release (Sign-KioskRelease.ps1 reads it).
-$KIT_VERSION = '2026.12.24.2'
+$KIT_VERSION = '2026.12.31.1'
 
 $script:DryRun = [bool]$WhatIfPreference
 $WhatIfPreference = $false          # every change below is gated by $script:DryRun instead
@@ -1178,17 +1178,36 @@ namespace StationKioskFacts
         /// <summary>The page state the heartbeat sends as facts.page (a JSON object), from the watchdog loop.</summary>
         public static void SetPage(string json) { pageFacts = (json != null && json.Length <= 2048) ? json : null; }
 
-        // The facts with "page" added: the heartbeat's copy only, /facts stays as it is.
+        // The facts with "page" and "wifi" added: the heartbeat's copy only, /facts stays as it is.
         static string FactsWithPage()
         {
             string facts = snapshot;
-            string page = pageFacts;
             if (facts == null) { return "null"; }
-            if (page == null) { return facts; }
+            facts = WithMember(facts, "page", pageFacts);
+            return WithMember(facts, "wifi", WifiJson());
+        }
+
+        static string WithMember(string facts, string name, string json)
+        {
+            if (json == null) { return facts; }
             int end = facts.LastIndexOf('}');
             if (end < 1) { return facts; }
             string head = facts.Substring(0, end).TrimEnd();
-            return head + (head.EndsWith("{") ? "" : ",") + "\"page\":" + page + "}";
+            return head + (head.EndsWith("{") ? "" : ",") + "\"" + name + "\":" + json + "}";
+        }
+
+        // The Wi-Fi facts from status\wifi.json (written by the SYSTEM guard task every 5 minutes): one small JSON object, or null.
+        static string WifiJson()
+        {
+            try
+            {
+                string path = Path.Combine(statusDir, "wifi.json");
+                if (!File.Exists(path) || new FileInfo(path).Length > 2048) { return null; }
+                string text = File.ReadAllText(path).Trim();
+                if (text.Length > 0 && text[0] == '\uFEFF') { text = text.Substring(1).Trim(); }
+                return (text.StartsWith("{") && text.EndsWith("}")) ? text : null;
+            }
+            catch (Exception) { return null; }
         }
 
         public static bool TryTakeLog(out string line)
@@ -1748,8 +1767,11 @@ namespace StationKioskFacts
                 try
                 {
                     string body = "{\"key\":" + Str(key) + ",\"kit\":" + Str(kit) + ",\"facts\":" + FactsWithPage() + ",\"updater\":" + UpdaterJson() + "}";
-                    status = Post(apiBase + "/api/kiosk/heartbeat", body);
+                    string answer;
+                    status = Post(apiBase + "/api/kiosk/heartbeat", body, out answer);
                     result = "HTTP " + status.ToString(CultureInfo.InvariantCulture);
+                    // What ScreensPizza asks of this station (wifi_harden), for the SYSTEM guard task.
+                    if (status >= 200 && status < 300 && answer != null && answer.StartsWith("{") && answer.Length <= 2048) { WriteStatus("server.json", answer); }
                 }
                 catch (Exception ex) { result = "failed: " + ex.Message; }
                 string sentAt = UtcNow();
@@ -1761,8 +1783,9 @@ namespace StationKioskFacts
             }
         }
 
-        static int Post(string url, string body)
+        static int Post(string url, string body, out string answer)
         {
+            answer = null;
             ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | (SecurityProtocolType)3072;   // TLS 1.2
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "POST";
@@ -1776,7 +1799,20 @@ namespace StationKioskFacts
             try
             {
                 using (Stream s = req.GetRequestStream()) { s.Write(b, 0, b.Length); }
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { return (int)resp.StatusCode; }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    try
+                    {
+                        using (StreamReader r = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        {
+                            char[] buf = new char[4096];
+                            int n = r.Read(buf, 0, buf.Length);
+                            answer = n > 0 ? new string(buf, 0, n).Trim() : null;
+                        }
+                    }
+                    catch (Exception) { answer = null; }
+                    return (int)resp.StatusCode;
+                }
             }
             catch (WebException ex)
             {
@@ -2351,7 +2387,8 @@ while ($true) {
 '@
 
 $GuardSource = @'
-# StationKiosk MeshAgent guard. Runs as SYSTEM every 5 minutes. Starts the MeshAgent service if it is stopped.
+# StationKiosk guard. Runs as SYSTEM every 5 minutes. Starts the MeshAgent service if it is stopped, and
+# looks after the Wi-Fi (facts for the heartbeat; adapter hardening where ScreensPizza asks for it).
 param([string]$ServiceName = 'Mesh Agent')
 $log = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'meshguard.log'
 try {
@@ -2362,6 +2399,146 @@ try {
     }
 } catch {
     Add-Content -LiteralPath $log -Value ('{0} error: {1}' -f (Get-Date -Format s), $_.Exception.Message)
+}
+
+# ---- Wi-Fi (kit 2026.12.31.1). Stations on Wi-Fi drop their link for seconds at a time (Store 20, Store 27),
+# and each drop takes the station out of its call. Every run this task writes what the Wi-Fi looks like to
+# status\wifi.json (sent with the heartbeat as facts.wifi), and, ONLY for a station ScreensPizza names
+# (status\server.json: wifi_harden), changes three adapter settings that cause such drops:
+#   - Windows may no longer switch the adapter off to save power;
+#   - roaming aggressiveness goes to its lowest setting;
+#   - a preferred band goes to "no preference".
+# The values found are kept in wifi-hardening.json and put back when ScreensPizza stops naming the station.
+# Each change restarts the adapter for a few seconds, so nothing is changed while a manager is connected.
+# >>> wifi facts and hardening (exercised by a test script with a sample netsh output)
+function ConvertFrom-NetshWlan {
+    param([string[]]$Lines)
+    $out = @{ ssid = $null; signal = $null; channel = $null; rate = $null; band = $null; connected = $false }
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^\s*([^:]+?)\s*:\s*(.*?)\s*$') { continue }
+        $name = $Matches[1]; $value = $Matches[2]
+        if ($name -eq 'State') { $out.connected = ($value -eq 'connected') }
+        elseif ($name -eq 'SSID') { $out.ssid = $value }
+        elseif ($name -eq 'Signal') { if ($value -match '(\d+)') { $out.signal = [int]$Matches[1] } }
+        elseif ($name -eq 'Channel') { if ($value -match '^(\d+)') { $out.channel = [int]$Matches[1] } }
+        elseif ($name -like 'Receive rate*') { if ($value -match '([\d.]+)') { $out.rate = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture) } }
+        elseif ($name -eq 'Band') { if ($value -match '([\d.]+)') { $out.band = $Matches[1] } }
+    }
+    if (($null -eq $out.band) -and ($null -ne $out.channel)) { $out.band = $(if ($out.channel -le 14) { '2.4' } else { '5' }) }
+    return $out
+}
+
+# The setting a hardened adapter should have for one advanced property, or $null to leave it alone.
+function Get-WifiHardenedValue {
+    param([string]$DisplayName, [string[]]$ValidValues)
+    $pick = { param([string]$Pattern) @($ValidValues | Where-Object { $_ -match $Pattern }) | Select-Object -First 1 }
+    if ($DisplayName -match 'Roam') {
+        $v = & $pick 'Lowest'
+        if (-not $v) { $v = & $pick '^\s*(\d+\.\s*)?Disabled?\s*$' }
+        return $v
+    }
+    if ($DisplayName -match 'Preferred Band|Band Preference') { return (& $pick 'No Prefer|Auto') }
+    return $null
+}
+# <<< wifi facts and hardening
+
+try {
+    $kitDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $statusDir = Join-Path $kitDir 'status'
+    $wifiLog = Join-Path $kitDir 'wifi.log'
+    $statePath = Join-Path $kitDir 'wifi-hardening.json'
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    function Write-WifiLog { param([string]$Text) Add-Content -LiteralPath $wifiLog -Value ('{0} {1}' -f (Get-Date -Format s), $Text) }
+    function Read-Json { param([string]$Path) if (Test-Path -LiteralPath $Path) { try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) } catch { } }; return $null }
+
+    $up = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' })
+    $wifi = @($up | Where-Object { ([string]$_.PhysicalMediaType -match '802\.11') -or ([string]$_.MediaType -match '802\.11') }) | Select-Object -First 1
+    $wired = (@($up | Where-Object { [string]$_.MediaType -eq '802.3' }).Count -gt 0)
+
+    $server = Read-Json (Join-Path $statusDir 'server.json')
+    $asked = ($null -ne $server) -and ($server.PSObject.Properties.Name -contains 'wifi_harden') -and ($server.wifi_harden -eq $true)
+    $state = Read-Json $statePath
+    $page = Read-Json (Join-Path $statusDir 'page.json')
+    $managers = 0
+    if (($null -ne $page) -and ($page.PSObject.Properties.Name -contains 'managers')) { try { $managers = [int]$page.managers } catch { $managers = 0 } }
+
+    if ($wifi) {
+        if ($asked -and ($null -eq $state) -and ($managers -eq 0)) {
+            $found = [ordered]@{ at = (Get-Date).ToUniversalTime().ToString('o'); adapter = [string]$wifi.Name; powerSave = $null; props = @() }
+            try {
+                $pm = Get-NetAdapterPowerManagement -Name $wifi.Name -ErrorAction Stop
+                $found.powerSave = [string]$pm.AllowComputerToTurnOffDevice
+                if ($found.powerSave -eq 'Enabled') {
+                    $pm.AllowComputerToTurnOffDevice = 'Disabled'
+                    $pm | Set-NetAdapterPowerManagement -ErrorAction Stop
+                    Write-WifiLog 'hardening: Windows may no longer switch the adapter off to save power'
+                }
+            } catch { Write-WifiLog ('hardening: power saving not changed: ' + $_.Exception.Message) }
+            foreach ($prop in @(Get-NetAdapterAdvancedProperty -Name $wifi.Name -ErrorAction SilentlyContinue)) {
+                $want = Get-WifiHardenedValue -DisplayName ([string]$prop.DisplayName) -ValidValues @($prop.ValidDisplayValues)
+                if ($want -and ([string]$prop.DisplayValue -ne [string]$want)) {
+                    try {
+                        Set-NetAdapterAdvancedProperty -Name $wifi.Name -DisplayName $prop.DisplayName -DisplayValue $want -ErrorAction Stop
+                        $found.props += @{ name = [string]$prop.DisplayName; value = [string]$prop.DisplayValue }
+                        Write-WifiLog ('hardening: {0}: "{1}" -> "{2}"' -f $prop.DisplayName, $prop.DisplayValue, $want)
+                    } catch { Write-WifiLog ('hardening: {0} not changed: {1}' -f $prop.DisplayName, $_.Exception.Message) }
+                }
+            }
+            [System.IO.File]::WriteAllText($statePath, ($found | ConvertTo-Json -Depth 4 -Compress), $utf8)
+            $state = Read-Json $statePath
+        } elseif ((-not $asked) -and ($null -ne $state) -and ($null -ne $server) -and ($managers -eq 0)) {
+            # ScreensPizza answered and no longer names this station: the settings found are put back.
+            foreach ($prop in @($state.props)) {
+                try {
+                    Set-NetAdapterAdvancedProperty -Name $wifi.Name -DisplayName $prop.name -DisplayValue $prop.value -ErrorAction Stop
+                    Write-WifiLog ('hardening undone: {0} back to "{1}"' -f $prop.name, $prop.value)
+                } catch { Write-WifiLog ('hardening undone: {0} not put back: {1}' -f $prop.name, $_.Exception.Message) }
+            }
+            if ([string]$state.powerSave -eq 'Enabled') {
+                try {
+                    $pm = Get-NetAdapterPowerManagement -Name $wifi.Name -ErrorAction Stop
+                    $pm.AllowComputerToTurnOffDevice = 'Enabled'
+                    $pm | Set-NetAdapterPowerManagement -ErrorAction Stop
+                    Write-WifiLog 'hardening undone: power saving back on'
+                } catch { Write-WifiLog ('hardening undone: power saving not put back: ' + $_.Exception.Message) }
+            }
+            Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+            $state = $null
+        }
+    }
+
+    $facts = [ordered]@{ at = (Get-Date).ToUniversalTime().ToString('o'); wifi = [bool]$wifi; wired = $wired; asked = $asked; hardened = ($null -ne $state) }
+    if ($wifi) {
+        $link = ConvertFrom-NetshWlan -Lines @(& netsh.exe wlan show interfaces 2>$null)
+        $facts.adapter = [string]$wifi.InterfaceDescription
+        $facts.driver = [string]$wifi.DriverVersionString
+        $facts.ssid = $link.ssid
+        $facts.signal = $link.signal
+        $facts.band = $link.band
+        $facts.channel = $link.channel
+        $facts.rate = $link.rate
+        $powerSave = $null
+        try { $powerSave = ([string](Get-NetAdapterPowerManagement -Name $wifi.Name -ErrorAction Stop).AllowComputerToTurnOffDevice -eq 'Enabled') } catch { }
+        $facts.powerSave = $powerSave
+        # Drops: the driver or the network ended the link (8003), or a security handshake had to start over
+        # (started 11010 without a success 11005), as Store 20 showed on 2026-12-25.
+        $since = (Get-Date).AddHours(-24)
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-WLAN-AutoConfig/Operational'; Id = 8003, 11010, 11005; StartTime = $since } -ErrorAction SilentlyContinue)
+        $count = {
+            param($From)
+            $in = @($events | Where-Object { $_.TimeCreated -ge $From })
+            $lost = @($in | Where-Object { $_.Id -eq 8003 }).Count
+            $retries = [Math]::Max(0, @($in | Where-Object { $_.Id -eq 11010 }).Count - @($in | Where-Object { $_.Id -eq 11005 }).Count)
+            return ($lost + $retries)
+        }
+        $facts.drops1h = (& $count (Get-Date).AddHours(-1))
+        $facts.drops24h = (& $count $since)
+    }
+    $target = Join-Path $statusDir 'wifi.json'
+    [System.IO.File]::WriteAllText("$target.tmp", ($facts | ConvertTo-Json -Depth 3 -Compress), $utf8)
+    Move-Item -LiteralPath "$target.tmp" -Destination $target -Force
+} catch {
+    Add-Content -LiteralPath $log -Value ('{0} wifi: {1}' -f (Get-Date -Format s), $_.Exception.Message)
 }
 '@
 
