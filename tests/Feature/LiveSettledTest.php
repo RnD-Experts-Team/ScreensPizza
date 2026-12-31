@@ -169,18 +169,47 @@ class LiveSettledTest extends TestCase
         $this->assertSame(57 * 60 - 5, $settled['totals']['present']);
         $this->assertSame(57 * 60 - 5, $settled['totals']['connected']);
 
-        // A second station joined 10 minutes ago and has not pushed during it: held at its start,
+        // A second station joined 4 minutes ago and has not pushed during it: held at its start,
         // not at its push from long before (its rows for this manager exist only while connected).
-        $this->row('session', null, -10, 0, station: $this->other);
+        $this->row('session', null, -4, 0, station: $this->other);
         $this->witnessedAt($this->other, -500);
-        $this->assertSame($this->held(-10), $this->settled()['until']);
+        $this->assertSame($this->held(-4), $this->settled()['until']);
         // Never pushed at all: the same.
         $this->witnessedAt($this->other, null);
-        $this->assertSame($this->held(-10), $this->settled()['until']);
+        $this->assertSame($this->held(-4), $this->settled()['until']);
 
         // That connection ended more than 2 minutes ago: it holds nothing back any more.
         ScreenUsageSegment::where('station_id', $this->other->id)->update(['ended_at' => $this->at(-2.5)]);
         $this->assertSame($this->held(-3), $this->settled()['until']);
+    }
+
+    public function test_a_station_that_is_down_does_not_freeze_the_counter(): void
+    {
+        $this->row('session', null, -60, 0);
+        $this->row('main', null, -60, 0);
+        $this->row('camera', 'visible', -60, 0);
+        $this->saw('st_online', null, -60, 0);
+        $this->saw('st_video', 'receiving', -60, 0);
+        $this->pushedAt(0);
+        $this->witnessedAt($this->station, 0);
+
+        // Another station's tile has been open for the whole hour, and that station never pushed
+        // (its PC is off): after SETTLE_SILENT_SECONDS it is not waited for.
+        $this->row('session', null, -60, 0, station: $this->other);
+        $this->witnessedAt($this->other, null);
+        $settled = $this->settled();
+        $this->assertSame($this->held(0), $settled['until']);
+        $this->assertSame(60 * 60 - 5, $settled['totals']['present']);
+
+        // It pushed long before this connection: the same.
+        $this->witnessedAt($this->other, -500);
+        $this->assertSame($this->held(0), $this->settled()['until']);
+
+        // It pushed 4 minutes ago and went quiet: still waited for, until the limit.
+        $this->witnessedAt($this->other, -4);
+        $this->assertSame($this->held(-4), $this->settled()['until']);
+        $this->witnessedAt($this->other, -ScreenUsageController::SETTLE_SILENT_SECONDS / 60);
+        $this->assertSame($this->held(0), $this->settled()['until']);
     }
 
     public function test_until_is_held_back_by_the_users_own_last_push(): void

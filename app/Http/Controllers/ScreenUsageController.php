@@ -262,6 +262,16 @@ class ScreenUsageController extends Controller
     private const SETTLE_RECENT_SECONDS = 120;
 
     /**
+     * A connected station that has sent nothing for this long is not waited for any more (see
+     * settled()). A station that is down (its PC off, its page closed) never pushes, and it used
+     * to hold every connected manager's counter at the start of their connection for as long as
+     * its tile stayed open: Store 2's Register, 2026-12-29, froze a manager's counter at 3 min
+     * for over an hour while the report said 51 min. Long enough for a station that only lost
+     * its link for a moment to push again.
+     */
+    public const SETTLE_SILENT_SECONDS = 300;
+
+    /**
      * `until` is held this far behind the push times, for the rows the pages date earlier than
      * the moment they send them:
      *  - a talk stretch closes 1.5 s after its last voiced sample, ending at that sample + 100 ms,
@@ -286,6 +296,8 @@ class ScreenUsageController extends Controller
      * connected at, or were in the last 2 minutes (screen_usage_pushes; else their latest push
      * anywhere); and, for every station they are connected to or were in the last 2 minutes,
      * that station's latest witness push (stations.last_witness_at); less SETTLED_MARGIN_SECONDS.
+     * A station that has been silent for SETTLE_SILENT_SECONDS is left out: it is down, and its
+     * rows, should it ever send any for that time, reach the report late like any late push.
      *
      * Why a row older than `until` cannot arrive later: each page sends its whole journal on
      * every push, its open segments ending at the push moment, and the push time is that moment
@@ -340,7 +352,12 @@ class ScreenUsageController extends Controller
         foreach ($connections->groupBy('station_id') as $stationId => $rows) {
             $marks ??= Station::whereIn('id', $connections->pluck('station_id')->unique())->pluck('last_witness_at', 'id');
             $mark = $marks[$stationId] ?? null;
-            $until = min($until, max($ts($rows->min('connected_at')), $mark === null ? PHP_INT_MIN : $ts($mark)));
+            $heard = max($ts($rows->min('connected_at')), $mark === null ? PHP_INT_MIN : $ts($mark));
+            // Silent since then for too long: a station that is down holds nothing back.
+            if ($now - $heard >= self::SETTLE_SILENT_SECONDS) {
+                continue;
+            }
+            $until = min($until, $heard);
         }
         // Nothing past the shift's latest connected moment is final: the report counts only time inside
         // the shift, and a new connection that has no length yet does not extend it until it does, so
