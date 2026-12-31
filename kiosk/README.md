@@ -269,6 +269,18 @@ the facts above and the updater's state. The facts sent also carry `page` (kit 2
 The result goes to `status\heartbeat.json`; a change of result goes to `status\watchdog.log`.
 ScreensPizza shows it in the **Stations kit** list (below).
 
+### Clock (kit 2026.12.31.2 and later)
+
+A station PC is in no domain, so Windows starts its time service only now and then, and the PCs are shut down every
+night. Measured on 2026-12-31: the service stopped (or disabled) on 7 of 12 stations, clocks 30 s to 17 minutes behind.
+Every row a station reports carries its clock, so a manager's face and the station's "video received" did not line up
+and that time was not counted.
+
+The guard task (every 5 minutes, SYSTEM) sets the `w32time` service to automatic start, starts it when it is stopped,
+gives it `time.windows.com` when it has no time server, and asks for a resync once an hour (`status\clock.json` holds the
+last time; what it did is in `meshguard.log`, lines starting `clock:`). The server also corrects a clock the page measured
+as 5 s or more off (before: only above 60 s).
+
 ### Wi-Fi (kit 2026.12.31.1 and later)
 
 Stations on Wi-Fi lose their link for seconds at a time (Store 20 on 2026-12-25: 25 drops "by the driver" in a
@@ -335,7 +347,7 @@ Everything is logged in `C:\ProgramData\StationKiosk\status\updater.log`. The st
 3. Commit `kiosk\releases\` with the change and deploy ScreensPizza. Within about an hour every idle station installs it.
 4. Watch the **Stations kit** list: the kit version column fills in, and the updater column shows any `rolled_back` or `verify_failed`.
 
-The current release is **2026.12.31.1**, sha256 `c4b09bd2bcd5da617eb61cbcae9cca2217f0f60ee2fc0ef4b6c244213ff96b93`.
+The current release is **2026.12.31.2**, sha256 `4fe204c33cc4f2bff8ded3d63701ba97ce592d9a376ed53530dc1687d1da266e`.
 
 ### One-time MeshCentral command (stations that have an older kit)
 
@@ -344,7 +356,7 @@ Stations installed before the self-updating kit have no updater yet. Run this on
 (one line; replace `<screens-api-host>` with the ScreensPizza host):
 
 ```
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $a='https://<screens-api-host>'; $f=Join-Path $env:ProgramData 'StationKiosk\Install-StationKiosk.download.ps1'; (New-Object Net.WebClient).DownloadFile($a+'/api/kiosk/release/installer',$f); if((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne 'c4b09bd2bcd5da617eb61cbcae9cca2217f0f60ee2fc0ef4b6c244213ff96b93'){Remove-Item -LiteralPath $f -Force; Write-Output 'StationKiosk: installer sha256 mismatch, nothing changed'; exit 9}; & $f -ApiBase $a -FromSavedState; $c=$LASTEXITCODE; Remove-Item -LiteralPath $f -Force; exit $c"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $a='https://<screens-api-host>'; $f=Join-Path $env:ProgramData 'StationKiosk\Install-StationKiosk.download.ps1'; (New-Object Net.WebClient).DownloadFile($a+'/api/kiosk/release/installer',$f); if((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '4fe204c33cc4f2bff8ded3d63701ba97ce592d9a376ed53530dc1687d1da266e'){Remove-Item -LiteralPath $f -Force; Write-Output 'StationKiosk: installer sha256 mismatch, nothing changed'; exit 9}; & $f -ApiBase $a -FromSavedState; $c=$LASTEXITCODE; Remove-Item -LiteralPath $f -Force; exit $c"
 ```
 
 What it does: downloads the released installer, checks it against the sha256 written in the command (the release above),

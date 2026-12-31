@@ -16,8 +16,6 @@ use Illuminate\Support\Facades\Storage;
  */
 class ScreenPlaybackController extends Controller
 {
-    /** As ScreenUsageController::store(): a smaller gap is delay, not a wrong clock. */
-    private const SKEW_MIN_SECONDS = 60;
     private const LIST_MAX_DAYS = 31;
     private const LIST_LIMIT = 2000;
 
@@ -53,12 +51,7 @@ class ScreenPlaybackController extends Controller
 
         $userId = (int) $request->attributes->get('authz_user_id');
         $now = now();
-        $skew = match (true) {
-            isset($data['clock_offset_ms']) => $data['clock_offset_ms'] / 1000,
-            isset($data['sent_at']) => Carbon::parse($data['sent_at'])->diffInSeconds($now, false),
-            default => 0,
-        };
-        $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
+        $skew = StationLinkController::skewSeconds($data, $now);
         $startedAt = Carbon::createFromTimestamp(StationLinkController::seconds($data['started_at']) + $skew, 'UTC');
         $endedAt = Carbon::createFromTimestamp(StationLinkController::seconds($data['ended_at']) + $skew, 'UTC');
         $duration = $startedAt->diffInSeconds($endedAt, false);
