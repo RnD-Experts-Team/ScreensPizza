@@ -33,6 +33,34 @@ class StationLinkController extends Controller
      */
     private const SKEW_MIN_SECONDS = 60;
 
+    /**
+     * A clock offset the page measured itself (a round trip to the server, `clock_offset_ms`) is
+     * exact to about a second, so it is applied from this size up. Station PCs whose Windows time
+     * service was stopped ran 30 to 50 s behind (Store 17, 2026-12-31): under the 60 s rule their
+     * "video received" rows sat that far away from the manager's rows and the time did not count.
+     * Below it nothing is shifted: a second or two of jitter between two batches is not worth it.
+     */
+    public const MEASURED_SKEW_MIN_SECONDS = 5;
+
+    /**
+     * Seconds to add to a client's timestamps: its measured offset when it sent one, otherwise
+     * arrival minus `sent_at` (only when that is too large to be delay).
+     */
+    public static function skewSeconds(array $data, Carbon $receivedAt): int
+    {
+        if (isset($data['clock_offset_ms'])) {
+            $skew = $data['clock_offset_ms'] / 1000;
+
+            return abs($skew) >= self::MEASURED_SKEW_MIN_SECONDS ? (int) round($skew) : 0;
+        }
+        if (! isset($data['sent_at'])) {
+            return 0;
+        }
+        $skew = Carbon::parse($data['sent_at'])->diffInSeconds($receivedAt, false);
+
+        return abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
+    }
+
     /** When the request reached PHP (public/index.php), before middleware, auth calls and DB queries. */
     private static function receivedAt(): Carbon
     {
@@ -179,12 +207,7 @@ class StationLinkController extends Controller
         }
 
         $now = now();
-        $skew = match (true) {
-            isset($data['clock_offset_ms']) => $data['clock_offset_ms'] / 1000,
-            isset($data['sent_at']) => Carbon::parse($data['sent_at'])->diffInSeconds(self::receivedAt(), false),
-            default => 0,
-        };
-        $skew = abs($skew) > self::SKEW_MIN_SECONDS ? (int) round($skew) : 0;
+        $skew = self::skewSeconds($data, self::receivedAt());
         $oldest = $now->copy()->subDays(self::MAX_AGE_DAYS)->getTimestamp();
         $latest = $now->copy()->addMinute()->getTimestamp();
 

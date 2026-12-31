@@ -96,7 +96,8 @@ class LiveParityTest extends TestCase
 
         Carbon::setTestNow($now);
         foreach (array_chunk($scenario['page'], self::BATCH) as $batch) {
-            $this->postJson('/api/1001/usage/segments', ['sent_at' => $scenario['page_sent_at'], 'segments' => $batch], $this->headers())
+            $this->postJson('/api/1001/usage/segments', ['sent_at' => $scenario['page_sent_at'],
+                'clock_offset_ms' => $this->offsetMs($scenario['page_sent_at']), 'segments' => $batch], $this->headers())
                 ->assertNoContent();
         }
         foreach ($scenario['stations'] as $k => $st) {
@@ -115,10 +116,17 @@ class LiveParityTest extends TestCase
         return ['shift' => ['since' => $shift['start'] * 1000, 'end' => $shift['end'] * 1000], 'settled' => $settled, 'mine_first' => $first, 'mine_final' => $final];
     }
 
+    /** What a browser measures and sends: the server's clock minus its own, in ms (here the test's clock minus `sent_at`). */
+    private function offsetMs(string $sentAt): int
+    {
+        return (int) round(Carbon::parse($sentAt)->diffInMilliseconds(now(), false));
+    }
+
     private function witness(array $link, string $sentAt, array $rows): void
     {
         foreach (array_chunk($rows, self::BATCH) as $batch) {
-            $this->postJson('/api/station-link/witness', ['key' => $link[0], 'device' => $link[1], 'sent_at' => $sentAt, 'segments' => $batch])
+            $this->postJson('/api/station-link/witness', ['key' => $link[0], 'device' => $link[1], 'sent_at' => $sentAt,
+                'clock_offset_ms' => $this->offsetMs($sentAt), 'segments' => $batch])
                 ->assertNoContent();
         }
     }
