@@ -104,8 +104,8 @@ class KioskTest extends TestCase
 
     public function test_the_heartbeat_keeps_one_row_per_station(): void
     {
-        $this->heartbeat()->assertNoContent();
-        $this->heartbeat(['kit' => '2026.12.10.1', 'updater' => ['state' => 'applying', 'note' => 'waiting for idle']])->assertNoContent();
+        $this->heartbeat()->assertOk();
+        $this->heartbeat(['kit' => '2026.12.10.1', 'updater' => ['state' => 'applying', 'note' => 'waiting for idle']])->assertOk();
 
         $kit = StationKit::sole();
         $this->assertSame($this->station->id, $kit->station_id);
@@ -114,6 +114,20 @@ class KioskTest extends TestCase
         $this->assertSame('waiting for idle', $kit->updater_note);
         $this->assertSame('Speakers (USB Audio)', $kit->facts['speakers'][0]['name']);
         $this->assertNotNull($kit->last_heartbeat_at);
+    }
+
+    public function test_the_answer_asks_only_the_named_stores_to_harden_their_wifi(): void
+    {
+        $store = (string) \App\Models\Store::query()->value('store_number');
+
+        config(['kiosk.wifi_harden_stores' => ['somewhere-else']]);
+        $this->heartbeat()->assertOk()->assertExactJson(['wifi_harden' => false]);
+        config(['kiosk.wifi_harden_stores' => [$store]]);
+        $this->heartbeat()->assertOk()->assertExactJson(['wifi_harden' => true]);
+        config(['kiosk.wifi_harden_stores' => ['*']]);
+        $this->heartbeat()->assertOk()->assertExactJson(['wifi_harden' => true]);
+        config(['kiosk.wifi_harden_stores' => []]);
+        $this->heartbeat()->assertOk()->assertExactJson(['wifi_harden' => false]);
     }
 
     public function test_a_heartbeat_with_an_unknown_key_or_a_bad_shape_is_refused(): void
@@ -129,14 +143,14 @@ class KioskTest extends TestCase
         config(['app.throttle_enforce' => true]);
 
         foreach (range(1, 6) as $_) {
-            $this->heartbeat()->assertNoContent();
+            $this->heartbeat()->assertOk();
         }
         $this->heartbeat()->assertStatus(429);
 
         // Another station's kit is not held back by it.
         $other = Station::create(['store_id' => 7, 'name' => 'BOH', 'room_name' => 'boh-1001', 'type' => Station::TYPE_STANDARD]);
         $this->link($other, str_repeat('o', 48));
-        $this->heartbeat(['key' => str_repeat('o', 48)])->assertNoContent();
+        $this->heartbeat(['key' => str_repeat('o', 48)])->assertOk();
     }
 
     public function test_the_station_list_shows_every_station_and_its_kit(): void
@@ -144,10 +158,10 @@ class KioskTest extends TestCase
         $this->release('2026.12.10.1');
         // Make line: linked, current kit, reporting. BOH: linked, old kit, silent for 10 minutes.
         // The store's Drive Through (made with the store): never linked, no kit.
-        $this->heartbeat(['kit' => '2026.12.10.1'])->assertNoContent();
+        $this->heartbeat(['kit' => '2026.12.10.1'])->assertOk();
         $boh = Station::create(['store_id' => 7, 'name' => 'BOH', 'room_name' => 'boh-1001', 'type' => Station::TYPE_STANDARD]);
         $this->link($boh, str_repeat('o', 48));
-        $this->heartbeat(['key' => str_repeat('o', 48), 'kit' => '2026.12.9.3', 'updater' => ['state' => 'verify_failed', 'note' => 'bad signature']])->assertNoContent();
+        $this->heartbeat(['key' => str_repeat('o', 48), 'kit' => '2026.12.9.3', 'updater' => ['state' => 'verify_failed', 'note' => 'bad signature']])->assertOk();
         StationKit::whereKey($boh->id)->update(['last_heartbeat_at' => now()->subMinutes(10)]);
         $drive = Station::where('store_id', 7)->where('type', Station::TYPE_DRIVE_THROUGH)->sole();
         Store::create(['id' => 8, 'store_number' => '2002']);
